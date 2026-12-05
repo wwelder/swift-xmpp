@@ -250,7 +250,13 @@ public actor XMPPSession {
 
     /// TCP, STARTTLS and authentication, then for a new session a bound
     /// resource. Returns the SASL mechanisms the server offered.
-    private func establish(jid: JID, purpose: Purpose) async throws -> [String] {
+    private func establish(jid given: JID, purpose: Purpose) async throws -> [String] {
+        // Over SASL2 the account is presented prepared (RFC 7622): lowercased,
+        // with no final dot. ejabberd 26.09 refuses a SASL2 name in another
+        // case even with the right password, and issues no FAST token to a
+        // stream that names its domain in another case. RFC 6120 SASL keeps
+        // the address as given, as before.
+        let jid = usesSASL2 ? (JID(given.bare) ?? given) : given
         transport.close()
         transport = StreamTransport()
         transport.pinnedCertificateSHA256 = pin
