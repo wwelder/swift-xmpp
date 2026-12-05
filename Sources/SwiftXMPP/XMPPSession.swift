@@ -211,6 +211,14 @@ public actor XMPPSession {
         trustedCertificates: [Data] = [],
         fastStore: FASTTokenStore? = nil, userAgent: UserAgent? = nil
     ) async throws -> ServerCapabilities {
+        // Checked before anything is replaced, so a refused call leaves an
+        // open session as it was. The server spends a login token on first
+        // use; without a store and a stable user agent the device would keep
+        // nothing in its place.
+        let isLoginToken: Bool
+        if case .loginToken = credential { isLoginToken = true } else { isLoginToken = false }
+        if isLoginToken, fastStore == nil || userAgent == nil { throw LoginTokenError.needsFASTStore }
+
         self.jid = jid
         self.credential = credential
         pin = pinnedCertificateSHA256
@@ -219,14 +227,7 @@ public actor XMPPSession {
         self.trustedCertificates = trustedCertificates
         self.fastStore = fastStore
         self.userAgent = userAgent
-        if case .loginToken = credential {
-            // The server spends the token on first use; without a store and a
-            // stable user agent the device would keep nothing in its place.
-            guard fastStore != nil, userAgent != nil else { throw LoginTokenError.needsFASTStore }
-            usesSASL2 = true
-        } else {
-            usesSASL2 = fastStore != nil && userAgent != nil
-        }
+        usesSASL2 = isLoginToken || (fastStore != nil && userAgent != nil)
         deliberatelyClosed = false
 
         let mechanisms = try await establish(jid: jid, purpose: .session)
