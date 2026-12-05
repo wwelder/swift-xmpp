@@ -82,6 +82,9 @@ final class StreamTransport: NSObject, StreamDelegate {
     private var continuation: CheckedContinuation<Void, Error>?
 
     func connect(host: String, port: Int, directTLS: Bool) async throws {
+        // A port comes from the caller's settings; outside this range
+        // `UInt32(port)` below would trap instead of failing.
+        guard (1...65535).contains(port) else { throw Failure.cannotConnect(host: host, port: port) }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             let thread = Thread { [weak self] in
