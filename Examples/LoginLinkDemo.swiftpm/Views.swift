@@ -28,6 +28,11 @@ struct ContentView: View {
                         Text(message)
                     } actions: {
                         Button("OK") { model.cancelConfirmation() }
+                        if let account = model.storedAccount {
+                            Button("Sign out of \(account)", role: .destructive) {
+                                Task { await model.signOut() }
+                            }
+                        }
                     }
                 }
             }
@@ -65,6 +70,20 @@ struct SignedOutView: View {
             if let error = model.linkError {
                 Text(error).foregroundStyle(.red)
             }
+            // A token kept from a sign-in that failed: say so, and let the
+            // user end it instead of waiting for the next launch to use it.
+            if let account = model.storedAccount {
+                VStack(spacing: 12) {
+                    Text("This device is still signed in as \(account), but not connected.")
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Connect") { Task { await model.restore() } }
+                        Button("Sign out", role: .destructive) { Task { await model.signOut() } }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
         }
         .padding()
         .sheet(isPresented: $scanning) {
@@ -90,7 +109,7 @@ struct ConfirmView: View {
                     .font(.title2.weight(.semibold))
                     .textSelection(.enabled)
                 LabeledContent("Server", value: link.jid.domain)
-                if let current = model.signedInAccount {
+                if let current = model.storedAccount {
                     LabeledContent("Replaces", value: current)
                 }
             }

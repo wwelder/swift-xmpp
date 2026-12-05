@@ -21,8 +21,14 @@ final class AppModel {
     var phase: Phase = .signedOut
     var linkError: String?
 
-    /// The account signed in now, shown when a new link would replace it.
+    /// The account signed in now.
     private(set) var signedInAccount: String?
+
+    /// The account this device may hold a FAST token for, connected or not:
+    /// after a sign-in that failed (offline, say) the token stays, and the
+    /// next launch signs in with it. Signing out, or confirming a new link,
+    /// invalidates that token on the server and deletes it here first.
+    private(set) var storedAccount: String? = UserDefaults.standard.string(forKey: "account")
 
     private let store = KeychainFASTStore()
     private var session: XMPPSession?
@@ -80,16 +86,23 @@ final class AppModel {
     }
 
     func confirm(_ link: LoginLink) async {
-        if session != nil { await signOut() }
         phase = .signingIn
+        // Whatever this device holds for an earlier account goes first,
+        // whether that account is connected or not.
+        await forgetAccount()
+        // Recorded before connecting: a FAST token can be saved before a
+        // later step fails, and Sign out must then still find it.
+        remember(link.jid.bare)
         await connect(link.jid, credential: link.credential)
     }
 
     /// On launch: sign back in with the FAST token, if there is one.
     func restore() async {
-        guard session == nil,
-              let jid = defaults.string(forKey: "account").flatMap(JID.init),
-              store.loadFASTToken(for: jid.bare) != nil else { return }
+        guard session == nil, let jid = storedAccount.flatMap(JID.init) else { return }
+        guard store.loadFASTToken(for: jid.bare) != nil else {
+            remember(nil)
+            return
+        }
         phase = .signingIn
         await connect(jid, credential: nil)
     }
@@ -99,16 +112,36 @@ final class AppModel {
         return try await session.createLoginLink()
     }
 
-    /// Invalidate the FAST token on the server and delete it here. The
-    /// library deletes it even when the server cannot be reached.
     func signOut() async {
-        if let session {
-            try? await session.signOut()
-        }
+        await forgetAccount()
+        phase = .signedOut
+    }
+
+    /// Invalidate the stored account's FAST token on the server and delete
+    /// it here, with or without an open session. The library deletes it even
+    /// when the server cannot be reached.
+    private func forgetAccount() async {
+        let open = session
         session = nil
         signedInAccount = nil
-        defaults.removeObject(forKey: "account")
-        phase = .signedOut
+        if let open {
+            try? await open.signOut()
+        } else if let jid = storedAccount.flatMap(JID.init) {
+            try? await XMPPSession.invalidateFASTToken(
+                for: jid, store: store, userAgent: userAgent, connectHost: connectHost,
+                connectPort: connectPort, trustedCertificates: trustedCertificates
+            )
+        }
+        remember(nil)
+    }
+
+    private func remember(_ account: String?) {
+        storedAccount = account
+        if let account {
+            defaults.set(account, forKey: "account")
+        } else {
+            defaults.removeObject(forKey: "account")
+        }
     }
 
     private func connect(_ jid: JID, credential: Credential?) async {
@@ -119,10 +152,13 @@ final class AppModel {
                 trustedCertificates: trustedCertificates, fastStore: store, userAgent: userAgent
             )
             self.session = session
-            defaults.set(jid.bare, forKey: "account")
+            remember(jid.bare)
             signedInAccount = jid.bare
             phase = .signedIn(await session.boundJID ?? jid.bare)
         } catch {
+            // A refused FAST token is already deleted; then nothing is left
+            // to sign out of.
+            if store.loadFASTToken(for: jid.bare) == nil { remember(nil) }
             phase = .failed(error.localizedDescription)
         }
     }
