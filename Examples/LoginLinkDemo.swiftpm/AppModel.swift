@@ -52,9 +52,15 @@ final class AppModel {
         defaults.string(forKey: Settings.host).flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    private var connectPort: Int {
-        Int(defaults.string(forKey: Settings.port) ?? "") ?? 5222
+    /// 5222 when the field is empty; nil when it holds anything but a port.
+    private var connectPort: Int? {
+        let text = (defaults.string(forKey: Settings.port) ?? "").trimmingCharacters(in: .whitespaces)
+        if text.isEmpty { return 5222 }
+        guard let port = Int(text), (1...65535).contains(port) else { return nil }
+        return port
     }
+
+    private static let badPort = "The port in Settings is not a number from 1 to 65535."
 
     /// Extra CA certificates, PEM or base64 DER, pasted in Settings.
     private var trustedCertificates: [Data] {
@@ -86,6 +92,12 @@ final class AppModel {
     }
 
     func confirm(_ link: LoginLink) async {
+        // Checked before anything is forgotten: with a bad port every step
+        // below would fail, and the old account would be gone for nothing.
+        guard let port = connectPort else {
+            phase = .failed(Self.badPort)
+            return
+        }
         phase = .signingIn
         // Whatever this device holds for an earlier account goes first,
         // whether that account is connected or not.
@@ -96,13 +108,13 @@ final class AppModel {
         if pending?.jid.bare == link.jid.bare {
             // The same account again: the server hears that the old token is
             // gone before this installation asks it for a new one.
-            await tellServer(pending)
+            await tellServer(pending, port: port)
         } else {
             // Another account: a slow or silent server for the old one must
             // not hold up this sign-in.
-            Task { await tellServer(pending) }
+            Task { await tellServer(pending, port: port) }
         }
-        await connect(link.jid, credential: link.credential)
+        await connect(link.jid, credential: link.credential, port: port)
     }
 
     /// On launch: sign back in with the FAST token, if there is one.
@@ -112,8 +124,12 @@ final class AppModel {
             remember(nil)
             return
         }
+        guard let port = connectPort else {
+            phase = .failed(Self.badPort)
+            return
+        }
         phase = .signingIn
-        await connect(jid, credential: nil)
+        await connect(jid, credential: nil, port: port)
     }
 
     func createLink() async throws -> (link: String, expires: Date) {
@@ -122,8 +138,14 @@ final class AppModel {
     }
 
     func signOut() async {
+        // As for confirm: a bad port is reported before the token is gone,
+        // while it can still be revoked.
+        guard let port = connectPort else {
+            phase = .failed(Self.badPort)
+            return
+        }
         phase = .signedOut
-        await tellServer(await forgetLocally())
+        await tellServer(await forgetLocally(), port: port)
     }
 
     /// A FAST token this device has already forgotten, which the server
@@ -151,11 +173,11 @@ final class AppModel {
 
     /// Have the server invalidate a token the device has already forgotten.
     /// A token it never hears about expires on its own.
-    private func tellServer(_ pending: PendingSignOut?) async {
+    private func tellServer(_ pending: PendingSignOut?, port: Int) async {
         guard let pending else { return }
         try? await XMPPSession.invalidateFASTToken(
             pending.token, for: pending.jid, userAgent: userAgent, connectHost: connectHost,
-            connectPort: connectPort, trustedCertificates: trustedCertificates
+            connectPort: port, trustedCertificates: trustedCertificates
         )
     }
 
@@ -168,11 +190,11 @@ final class AppModel {
         }
     }
 
-    private func connect(_ jid: JID, credential: Credential?) async {
+    private func connect(_ jid: JID, credential: Credential?, port: Int) async {
         do {
             let session = XMPPSession()
             _ = try await session.connect(
-                jid: jid, credential: credential, connectHost: connectHost, connectPort: connectPort,
+                jid: jid, credential: credential, connectHost: connectHost, connectPort: port,
                 trustedCertificates: trustedCertificates, fastStore: store, userAgent: userAgent
             )
             self.session = session
