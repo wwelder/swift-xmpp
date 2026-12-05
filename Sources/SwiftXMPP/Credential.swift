@@ -42,6 +42,10 @@ public enum Credential: Sendable {
     /// form of a secret it minted a minute ago. Used for exactly one sign-in:
     /// the session never keeps it for reconnecting, and a caller that passes a
     /// `FASTTokenStore` gets the device's own token in the same exchange.
+    ///
+    /// Sent only over SASL2 to a server that offers a FAST mechanism this
+    /// library supports; otherwise the sign-in fails before the token leaves
+    /// the device, so the link is not spent.
     case loginToken(String)
 
     var isBearerToken: Bool {
