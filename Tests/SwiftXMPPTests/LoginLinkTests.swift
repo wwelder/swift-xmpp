@@ -39,6 +39,12 @@ final class LoginLinkParsingTests: XCTestCase {
         XCTAssertEqual(link.jid.domain, "capulet.lit")
     }
 
+    /// FAST tokens are kept under `bare`, so it must not depend on case.
+    func testBareIsTheCanonicalAccount() throws {
+        XCTAssertEqual(try XCTUnwrap(JID("Juliet@Capulet.LIT")).bare, "juliet@capulet.lit")
+        XCTAssertEqual(try XCTUnwrap(JID("Juliet@Capulet.LIT")).bare, try XCTUnwrap(JID("juliet@capulet.lit")).bare)
+    }
+
     /// Existing practice carries the real password. Accepted, flagged, and
     /// never preferred over a token.
     func testPasswordKey() throws {

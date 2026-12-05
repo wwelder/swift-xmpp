@@ -1224,7 +1224,11 @@ public struct JID: Hashable, Sendable, CustomStringConvertible {
     public let local: String
     public let domain: String
 
-    public var bare: String { "\(local)@\(domain)" }
+    /// The account, as one canonical string: both parts lowercased, as
+    /// RFC 7622 compares them (case-mapped localpart, case-insensitive
+    /// domain). FAST tokens are kept under this key, so `Juliet@Capulet.lit`
+    /// and `juliet@capulet.lit` find the same token.
+    public var bare: String { "\(local.lowercased())@\(domain.lowercased())" }
     public var description: String { bare }
 
     public init?(_ raw: String) {
