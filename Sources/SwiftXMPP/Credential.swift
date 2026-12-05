@@ -43,9 +43,11 @@ public enum Credential: Sendable {
     /// the session never keeps it for reconnecting, and a caller that passes a
     /// `FASTTokenStore` gets the device's own token in the same exchange.
     ///
-    /// Sent only over SASL2 to a server that offers a FAST mechanism this
-    /// library supports; otherwise the sign-in fails before the token leaves
-    /// the device, so the link is not spent.
+    /// Needs a `FASTTokenStore` and a `UserAgent`, and is sent only over SASL2
+    /// to a server that offers a FAST mechanism this library supports;
+    /// otherwise the sign-in fails before the token leaves the device, so the
+    /// link is not spent. A server that accepts the token but issues no FAST
+    /// token makes the sign-in fail too.
     case loginToken(String)
 
     var isBearerToken: Bool {
@@ -59,6 +61,18 @@ public enum Credential: Sendable {
         if case .loginToken = self { return false }
         return true
     }
+}
+
+/// Why a login token was not sent.
+public struct LoginTokenError: Error, LocalizedError, Equatable, Sendable {
+    public let errorDescription: String?
+
+    /// The caller passed no `FASTTokenStore` or no `UserAgent`, so the device
+    /// could not keep a token of its own and the link would be spent on a
+    /// single session.
+    public static let needsFASTStore = LoginTokenError(
+        errorDescription: "A sign-in link needs a FAST token store and a user agent, so that this device can keep its own sign-in token."
+    )
 }
 
 /// A SASL mechanism this library can perform, strongest first within its family.

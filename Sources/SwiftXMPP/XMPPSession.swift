@@ -220,6 +220,9 @@ public actor XMPPSession {
         self.fastStore = fastStore
         self.userAgent = userAgent
         if case .loginToken = credential {
+            // The server spends the token on first use; without a store and a
+            // stable user agent the device would keep nothing in its place.
+            guard fastStore != nil, userAgent != nil else { throw LoginTokenError.needsFASTStore }
             usesSASL2 = true
         } else {
             usesSASL2 = fastStore != nil && userAgent != nil
@@ -336,7 +339,7 @@ public actor XMPPSession {
                 }
                 throw Failure.authenticationRejected(condition)
             }
-            try await finishSASL2(success, jid: jid, purpose: purpose)
+            try await finishSASL2(success, jid: jid, purpose: purpose, spentLoginToken: false)
             return
         }
         guard purpose != .invalidateFAST else {
@@ -345,7 +348,9 @@ public actor XMPPSession {
         guard let credential else { throw Failure.noSharedMechanism(offered: offer.mechanisms) }
         // A login token is spent by the server on first use, so it is only
         // sent to a server that can hand the device a FAST token in its place.
-        if case .loginToken = credential, fastMechanism == nil {
+        let isLoginToken: Bool
+        if case .loginToken = credential { isLoginToken = true } else { isLoginToken = false }
+        if isLoginToken, requestToken == nil {
             throw Failure.unsupported("FAST sign-in tokens")
         }
         guard let mechanism = Mechanism.choose(for: credential, from: offer.mechanisms) else {
@@ -398,7 +403,7 @@ public actor XMPPSession {
             success = SASL2.Success(outcome, fastMechanism: requestToken)
         }
         if !credential.isReusable { self.credential = nil }
-        try await finishSASL2(success, jid: jid, purpose: purpose)
+        try await finishSASL2(success, jid: jid, purpose: purpose, spentLoginToken: isLoginToken)
     }
 
     /// One FAST exchange (XEP-0484 with HT-SHA-256-NONE). The server must
@@ -424,7 +429,9 @@ public actor XMPPSession {
 
     /// Keep what the server handed over, read the features of the signed-in
     /// stream, and for a new session bind a resource.
-    private func finishSASL2(_ success: SASL2.Success, jid: JID, purpose: Purpose) async throws {
+    private func finishSASL2(
+        _ success: SASL2.Success, jid: JID, purpose: Purpose, spentLoginToken: Bool
+    ) async throws {
         if purpose == .invalidateFAST {
             fastStore?.deleteFASTToken(for: jid.bare)
             return
@@ -432,6 +439,11 @@ public actor XMPPSession {
         // A server may rotate the token on any sign-in (XEP-0484 §5).
         if let token = success.fastToken {
             fastStore?.saveFASTToken(token, for: jid.bare)
+        } else if spentLoginToken {
+            // The link is used up and nothing replaced it: reported, not
+            // passed off as a sign-in the device could repeat.
+            disconnect()
+            throw Failure.unexpected("the server issued no sign-in token for this device")
         }
         // SASL2 has no stream restart: the server follows <success/> with the
         // features of the signed-in stream (XEP-0388 §2.6.1). Stream

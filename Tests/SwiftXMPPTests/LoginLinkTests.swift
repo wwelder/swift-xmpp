@@ -256,6 +256,30 @@ final class FASTSignOutTests: XCTestCase {
     }
 }
 
+final class LoginTokenUseTests: XCTestCase {
+    /// Without a store the device could keep nothing in place of the token,
+    /// so the link must not be spent: refused before any connection.
+    func testALoginTokenNeedsAFASTStore() async throws {
+        let jid = try XCTUnwrap(JID("juliet@capulet.lit"))
+        let agent = UserAgent(id: UUID(), software: "test")
+        let store = MemoryFASTStore(FASTToken(token: "t", mechanism: "HT-SHA-256-NONE", expiry: nil), for: "nobody@x")
+        let cases: [(FASTTokenStore?, UserAgent?)] = [(nil, agent), (store, nil), (nil, nil)]
+        for (fastStore, userAgent) in cases {
+            do {
+                // Port 1 on loopback: if anything were sent, it would fail
+                // differently.
+                _ = try await XMPPSession().connect(
+                    jid: jid, credential: .loginToken("one-time"), connectHost: "127.0.0.1", connectPort: 1,
+                    fastStore: fastStore, userAgent: userAgent
+                )
+                XCTFail("a login token without a store and a user agent should be refused")
+            } catch let error as LoginTokenError {
+                XCTAssertEqual(error, .needsFASTStore)
+            }
+        }
+    }
+}
+
 final class ConnectionSettingsTests: XCTestCase {
     /// A port out of range is refused before any connection, not a crash.
     func testAPortOutOfRangeIsRefused() async throws {
