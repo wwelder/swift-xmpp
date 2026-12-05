@@ -19,7 +19,7 @@ let package = Package(
             bundleIdentifier: "org.swiftxmpp.LoginLinkDemo",
             displayVersion: "1.0",
             bundleVersion: "1",
-            appIcon: .placeholder(icon: .key),
+            appIcon: .placeholder(icon: .chatMessage),
             accentColor: .presetColor(.blue),
             supportedDeviceFamilies: [.pad, .phone],
             supportedInterfaceOrientations: [.portrait, .landscapeRight, .landscapeLeft],
