@@ -152,8 +152,6 @@ final class SASL2Tests: XCTestCase {
         let offer = try XCTUnwrap(SASL2.Offer(features: features))
         XCTAssertEqual(offer.mechanisms, ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-1"])
         XCTAssertEqual(offer.fastMechanisms, ["HT-SHA-256-NONE", "HT-SHA-256-EXPR"])
-        XCTAssertTrue(offer.bind2)
-        XCTAssertTrue(offer.inlineStreamManagement)
     }
 
     func testNoOfferWithoutSASL2() throws {
@@ -161,17 +159,18 @@ final class SASL2Tests: XCTestCase {
         XCTAssertNil(SASL2.Offer(features: features))
     }
 
-    func testAuthenticateWithTokenRequestAndBind() {
+    func testAuthenticateWithTokenRequest() {
         let agent = UserAgent(id: UUID(uuidString: "D4565FA7-4D72-4749-B3D3-740EDBF87770")!, software: "Demo", device: "Tablet")
         let element = SASL2.authenticate(
             mechanism: "PLAIN", initialResponse: Data("\u{0}juliet\u{0}one-time".utf8),
-            userAgent: agent, bindTag: "Demo", requestFASTToken: "HT-SHA-256-NONE"
+            userAgent: agent, requestFASTToken: "HT-SHA-256-NONE"
         )
         XCTAssertEqual(element.xmlns, "urn:xmpp:sasl:2")
         XCTAssertEqual(element["mechanism"], "PLAIN")
         XCTAssertEqual(element.childText("initial-response"), "AGp1bGlldABvbmUtdGltZQ==")
         XCTAssertEqual(element.child("user-agent")?["id"], "d4565fa7-4d72-4749-b3d3-740edbf87770")
-        XCTAssertEqual(element.child("bind", xmlns: "urn:xmpp:bind:0")?.childText("tag"), "Demo")
+        // No Bind 2 request: see SASL2's documentation.
+        XCTAssertNil(element.child("bind", xmlns: "urn:xmpp:bind:0"))
         XCTAssertEqual(element.child("request-token", xmlns: "urn:xmpp:fast:0")?["mechanism"], "HT-SHA-256-NONE")
         XCTAssertNil(element.child("fast", xmlns: "urn:xmpp:fast:0"))
     }
@@ -180,14 +179,14 @@ final class SASL2Tests: XCTestCase {
         let agent = UserAgent(id: UUID(), software: "Demo")
         let element = SASL2.authenticate(
             mechanism: "HT-SHA-256-NONE", initialResponse: Data([1]), userAgent: agent,
-            bindTag: nil, requestFASTToken: nil, fast: .invalidate
+            requestFASTToken: nil, fast: .invalidate
         )
         XCTAssertEqual(element.child("fast", xmlns: "urn:xmpp:fast:0")?["invalidate"], "true")
         XCTAssertNil(element.child("bind", xmlns: "urn:xmpp:bind:0"))
     }
 
     /// The success element as ejabberd 26.09 sends it, token value replaced.
-    func testSuccessWithFastTokenAndBind() throws {
+    func testSuccessWithFastToken() throws {
         let element = try parse("""
         <success xmlns='urn:xmpp:sasl:2'><token xmlns='urn:xmpp:fast:0' token='EXAMPLE' expiry='2027-01-04T09:37:51Z'/>\
         <bound xmlns='urn:xmpp:bind:0'/><additional-data/>\
@@ -195,7 +194,6 @@ final class SASL2Tests: XCTestCase {
         """)
         let success = SASL2.Success(element, fastMechanism: "HT-SHA-256-NONE")
         XCTAssertEqual(success.authorizationIdentifier, "alice@login-link.test/e2e.+eIZUtSfy0")
-        XCTAssertTrue(success.bound)
         XCTAssertEqual(success.additionalData, Data())
         XCTAssertEqual(success.fastToken?.token, "EXAMPLE")
         XCTAssertEqual(success.fastToken?.mechanism, "HT-SHA-256-NONE")

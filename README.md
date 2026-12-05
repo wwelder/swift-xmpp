@@ -30,7 +30,7 @@ capabilities.services         // disco#items
 | XEP-0280 | message carbons |
 | XEP-0352 | client state indication |
 | XEP-0357 | push registration (the client's half) |
-| XEP-0388 / 0386 | SASL2 and Bind 2: authenticate and bind in one round trip |
+| XEP-0388 | SASL2, for Login Links and FAST; other sign-ins use RFC 6120 SASL as before |
 | XEP-0484 | FAST: a per-device sign-in token, kept by a store you supply, invalidated on sign-out |
 | Login Links | sign in with a one-time token from an `xmpp:…?login;token=…` link, usually a QR code |
 
@@ -41,8 +41,11 @@ on port 5222.
 
 ## What it does not do yet
 
-Message archives (XEP-0313) are not implemented. OMEMO (XEP-0384) is in
-progress, and deserves a word about how.
+Message archives (XEP-0313) are not implemented, and so neither is Bind 2
+(XEP-0386): a server that binds that way drops the account's offline messages
+and expects the client to fetch them from the archive. After SASL2 the
+resource is bound the RFC 6120 way. OMEMO (XEP-0384) is in progress, and
+deserves a word about how.
 
 End-to-end encryption is not a thing to implement casually, and none of the
 primitives here are ours: X25519, Ed25519, HKDF, HMAC and AES all come from
