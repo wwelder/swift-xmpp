@@ -191,12 +191,15 @@ extension XMPPSession {
         return (link, expires)
     }
 
-    /// An XEP-0082 DateTime, with or without fractional seconds.
+    /// An XEP-0082 DateTime, with or without fractional seconds. XEP-0082
+    /// allows any number of digits there; they are cut or padded to the three
+    /// the formatter reads.
     static func parseDateTime(_ text: String) -> Date? {
-        let plain = ISO8601DateFormatter()
-        if let date = plain.date(from: text) { return date }
+        if let date = ISO8601DateFormatter().date(from: text) { return date }
+        guard let range = text.range(of: #"\.[0-9]+"#, options: .regularExpression) else { return nil }
+        let millis = String((String(text[range].dropFirst()) + "000").prefix(3))
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: text)
+        return fractional.date(from: text.replacingCharacters(in: range, with: "." + millis))
     }
 }

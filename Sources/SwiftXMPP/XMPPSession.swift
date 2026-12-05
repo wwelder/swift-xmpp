@@ -441,14 +441,17 @@ public actor XMPPSession {
             fastStore?.deleteFASTToken(for: jid.bare)
             return
         }
-        // A server may rotate the token on any sign-in (XEP-0484 §5).
-        if let token = success.fastToken {
+        // A server may rotate the token on any sign-in (XEP-0484 §5). The
+        // token must carry an expiry (XEP-0484 requires one) that is still
+        // ahead; any other token could not sign this device in again, and is
+        // not kept.
+        if let token = success.fastToken, let expiry = token.expiry, expiry > Date() {
             fastStore?.saveFASTToken(token, for: jid.bare)
         } else if spentLoginToken {
-            // The link is used up and nothing replaced it: reported, not
-            // passed off as a sign-in the device could repeat.
+            // The link is used up and nothing usable replaced it: reported,
+            // not passed off as a sign-in the device could repeat.
             disconnect()
-            throw Failure.unexpected("the server issued no sign-in token for this device")
+            throw Failure.unexpected("the server issued no usable sign-in token for this device")
         }
         // SASL2 has no stream restart: the server follows <success/> with the
         // features of the signed-in stream (XEP-0388 §2.6.1). Stream
