@@ -165,6 +165,9 @@ enum LoginLinkCommands {
 
             case "sign-out":
                 guard arguments.count == 2, let jid = account(arguments[1]) else { say("usage: xmpp-cli sign-out <jid>"); return 2 }
+                // Said plainly rather than reported as a sign-out that never
+                // reached the server.
+                guard store.loadFASTToken(for: jid.bare) != nil else { say("no FAST token for \(jid)"); return 4 }
                 try await XMPPSession.invalidateFASTToken(
                     for: jid, store: store, userAgent: agent, connectHost: host, connectPort: port,
                     trustedCertificates: anchors
