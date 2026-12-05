@@ -163,6 +163,13 @@ final class FASTTests: XCTestCase {
         XCTAssertEqual(hex(HT.expectedServerData(token: "s3cr3t-fast-token")),
                        "5ff8fded1530dee611bcb0f8fb0c2888c13923966502cb3e5eeb148de5ac8e64")
     }
+
+    /// The token is kept under the case-mapped account, and a server refuses
+    /// it under any other spelling: an address typed as "Juliet" must be
+    /// sent as "juliet".
+    func testTheAuthcidIsCaseMapped() {
+        XCTAssertEqual(HT.initialResponse(username: "Juliet", token: "t"), HT.initialResponse(username: "juliet", token: "t"))
+    }
 }
 
 private struct NoElement: Error {}
