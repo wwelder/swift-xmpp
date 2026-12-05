@@ -86,6 +86,9 @@ let (uri, expires) = try await session.createLoginLink()
 
 // Sign out: the server forgets the token, and so does the store.
 try await session.signOut()
+
+// Sign out with no open session (the last sign-in failed, say): by account.
+try await XMPPSession.invalidateFASTToken(for: jid, store: keychainStore, userAgent: agent)
 ```
 
 A link is never a reason to connect somewhere: only the account is read from
@@ -97,7 +100,17 @@ check off.
 `Examples/LoginLinkDemo.swiftpm` is an iOS app showing the whole flow: scan or
 paste, confirm, sign in, show a code, sign out. `xmpp-cli` runs the same flow
 from a terminal (`login-link`, `fast`, `create-link`, `sign-out`; see
-`Sources/XMPPCLI/LoginLinkCommands.swift`).
+`Sources/XMPPCLI/LoginLinkCommands.swift`). Against the test server in
+xmpp-login-link (`test/server.sh start` there), with `LL` its checkout:
+
+```sh
+export XMPP_CONNECT_HOST=127.0.0.1 XMPP_CONNECT_PORT=15222 \
+       XMPP_CA="$LL/test/certs/ca.pem" XMPP_STATE="$PWD/cli-state.json"
+swift run xmpp-cli login-link "$("$LL/test/e2e.py" link alice@login-link.test)"  # stops to confirm; add --yes
+swift run xmpp-cli fast alice@login-link.test
+swift run xmpp-cli create-link alice@login-link.test  # "$LL/test/e2e.py" use '<link>' consumes it
+swift run xmpp-cli sign-out alice@login-link.test
+```
 
 ## Two decisions worth knowing about
 

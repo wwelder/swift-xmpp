@@ -113,10 +113,10 @@ enum LoginLinkCommands {
                 // The confirmation every client owes its user before using a
                 // link. Here it is the --yes flag, given after reading this line.
                 say("CONFIRM sign in as \(link.jid) (server \(link.jid.domain))")
+                if link.token == nil { say("WARNING this link contains the account password") }
                 guard arguments.contains("--yes") else {
                     say("not confirmed: run again with --yes to sign in as \(link.jid)"); return 3
                 }
-                if link.token == nil { say("WARNING this link contains the account password") }
                 let session = try await connect(link.jid, link.credential)
                 let bound = await session.boundJID ?? "?"
                 say("SIGNED_IN \(bound)")

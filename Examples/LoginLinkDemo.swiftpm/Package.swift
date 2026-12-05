@@ -16,7 +16,7 @@ let package = Package(
         .iOSApplication(
             name: "LoginLinkDemo",
             targets: ["AppModule"],
-            bundleIdentifier: "org.swiftxmpp.LoginLinkDemo",
+            bundleIdentifier: "com.example.LoginLinkDemo",
             displayVersion: "1.0",
             bundleVersion: "1",
             appIcon: .placeholder(icon: .chatMessage),

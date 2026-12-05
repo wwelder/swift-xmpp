@@ -50,9 +50,14 @@ final class LoginLinkParsingTests: XCTestCase {
         XCTAssertNil(both.password)
     }
 
-    func testFirstOccurrenceOfAKeyWins() throws {
-        let link = try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=first;token=second")
-        XCTAssertEqual(link.token, "first")
+    func testARepeatedKeyIsRejected() {
+        XCTAssertThrowsError(try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=first;token=second")) {
+            XCTAssertEqual($0 as? LoginLink.ParseError, .repeatedKey("token"))
+        }
+        // Repeated after percent-decoding counts too.
+        XCTAssertThrowsError(try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=a;t%6Fken=b"))
+        // An ignored key repeated is still a malformed link.
+        XCTAssertThrowsError(try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=a;host=x;host=y"))
     }
 
     func testResourceFragmentAndAuthorityAreIgnored() throws {

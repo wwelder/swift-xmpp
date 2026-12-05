@@ -46,6 +46,7 @@ public struct LoginLink: Equatable, Sendable {
         case noAccount
         case notALoginLink
         case noCredential
+        case repeatedKey(String)
 
         public var errorDescription: String? {
             switch self {
@@ -53,6 +54,7 @@ public struct LoginLink: Equatable, Sendable {
             case .noAccount: "This link does not name an account."
             case .notALoginLink: "This XMPP link is not a sign-in link."
             case .noCredential: "This sign-in link carries no token."
+            case .repeatedKey: "This sign-in link is malformed."
             }
         }
     }
@@ -108,13 +110,15 @@ public struct LoginLink: Equatable, Sendable {
         let parts = query.split(separator: ";", omittingEmptySubsequences: false)
         guard parts.first.map(String.init) == "login" else { throw ParseError.notALoginLink }
         var keys: [String: String] = [:]
-        for pair in parts.dropFirst() {
+        for pair in parts.dropFirst() where !pair.isEmpty {
             let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard let key = kv.first.flatMap({ String($0).removingPercentEncoding }) else { continue }
             let value = kv.count > 1 ? (String(kv[1]).removingPercentEncoding ?? "") : ""
-            // First occurrence wins; a repeated key is not a way to smuggle a
-            // second value past a check made on the first.
-            if keys[key] == nil { keys[key] = value }
+            // A repeated key makes the link invalid (the specification says so),
+            // rather than letting one parser read the first value and another
+            // the last.
+            guard keys[key] == nil else { throw ParseError.repeatedKey(key) }
+            keys[key] = value
         }
         let token = keys["token"].flatMap { $0.isEmpty ? nil : $0 }
         let password = keys["password"].flatMap { $0.isEmpty ? nil : $0 }
