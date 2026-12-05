@@ -92,7 +92,16 @@ try await session.signOut()
 
 // Sign out with no open session (the last sign-in failed, say): by account.
 try await XMPPSession.invalidateFASTToken(for: jid, store: keychainStore, userAgent: agent)
+
+// Or with a token already taken out of the store, so the device forgets it
+// at once and the server part can finish in the background.
+try await XMPPSession.invalidateFASTToken(token, for: jid, userAgent: agent)
 ```
+
+A login token is sent only over SASL2, to a server that offers FAST with
+`HT-SHA-256-NONE`. Otherwise `connect` fails before the token leaves the
+device, and the link is not spent. A caller that passes neither a login token
+nor a FAST store signs in as it always did, with RFC 6120 SASL.
 
 A link is never a reason to connect somewhere: only the account is read from
 it. The server is the account's domain (or a `connectHost` your app was
