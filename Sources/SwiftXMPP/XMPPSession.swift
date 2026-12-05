@@ -323,10 +323,13 @@ public actor XMPPSession {
                     use: purpose == .invalidateFAST ? .invalidate : .signIn
                 )
             } catch Failure.authenticationRejected(let condition) {
-                // Revoked, expired, or issued to another installation. It will
-                // never work again; the next attempt uses the credential, if
-                // the caller gave one.
-                fastStore?.deleteFASTToken(for: jid.bare)
+                // Revoked, expired, or issued to another installation: it will
+                // never work again, and the next attempt uses the credential,
+                // if the caller gave one. A temporary failure says nothing
+                // about the token, so it is kept for the next attempt.
+                if condition != "temporary-auth-failure" {
+                    fastStore?.deleteFASTToken(for: jid.bare)
+                }
                 throw Failure.authenticationRejected(condition)
             }
             try await finishSASL2(success, jid: jid, purpose: purpose)
