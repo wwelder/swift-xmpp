@@ -160,9 +160,8 @@ struct SignedInView: View {
 struct LinkView: View {
     @Environment(AppModel.self) private var model
     @State private var link: String?
-    @State private var expires: Date?
-    /// When the shown code stops working: its expiry, or a minute after it
-    /// was fetched when the server gave none. The code is not shown past it.
+    /// When the shown code stops working: the expiry the server gave it. The
+    /// code is not shown past it.
     @State private var deadline: Date?
     @State private var error: String?
     @State private var captured = UIScreen.main.isCaptured
@@ -186,12 +185,10 @@ struct LinkView: View {
                                 .scaledToFit()
                                 .frame(maxWidth: 320)
                                 .accessibilityLabel("Sign-in code")
-                            if expires != nil {
-                                let left = max(0, Int(deadline.timeIntervalSince(context.date)))
-                                Text("Valid for \(left / 60):\(String(format: "%02d", left % 60))")
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                            }
+                            let left = max(0, Int(deadline.timeIntervalSince(context.date)))
+                            Text("Valid for \(left / 60):\(String(format: "%02d", left % 60))")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
                             Button("Copy link") {
                                 // The screen redraws once a second; a tap in
                                 // the last moment must not copy a dead code.
@@ -233,14 +230,12 @@ struct LinkView: View {
         while !Task.isCancelled {
             do {
                 let fresh = try await model.createLink()
-                let lapses = fresh.expires ?? .now.addingTimeInterval(60)
                 link = fresh.link
-                expires = fresh.expires
-                deadline = lapses
+                deadline = fresh.expires
                 error = nil
                 // The floor keeps a code with a very short or skewed expiry
                 // from refetching in a loop; it is hidden at `deadline` anyway.
-                try await Task.sleep(for: .seconds(max(5, lapses.timeIntervalSinceNow - 10)))
+                try await Task.sleep(for: .seconds(max(5, fresh.expires.timeIntervalSinceNow - 10)))
             } catch is CancellationError {
                 return
             } catch {

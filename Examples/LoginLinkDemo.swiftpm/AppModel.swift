@@ -116,7 +116,7 @@ final class AppModel {
         await connect(jid, credential: nil)
     }
 
-    func createLink() async throws -> (link: String, expires: Date?) {
+    func createLink() async throws -> (link: String, expires: Date) {
         guard let session else { throw CancellationError() }
         return try await session.createLoginLink()
     }
