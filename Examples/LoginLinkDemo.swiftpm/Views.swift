@@ -135,7 +135,7 @@ struct SignedInView: View {
     }
 }
 
-/// Shows a login link as a QR code with its countdown, and replaces it shortly
+/// Shows a login link as a QR code with the account and a countdown, and replaces it shortly
 /// before it expires for as long as the screen is open. Hidden while the
 /// screen is recorded or mirrored.
 struct LinkView: View {
@@ -152,6 +152,9 @@ struct LinkView: View {
                                        systemImage: "eye.slash",
                                        description: Text("Stop recording or mirroring to see the code."))
             } else if let link, let image = qrImage(link) {
+                if let account = model.signedInAccount {
+                    Text("Signs in as \(account)").font(.headline)
+                }
                 Image(uiImage: image)
                     .interpolation(.none)
                     .resizable()
