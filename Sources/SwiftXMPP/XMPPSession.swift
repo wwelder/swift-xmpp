@@ -291,8 +291,11 @@ public actor XMPPSession {
         guard purpose != .invalidateFAST else { throw Failure.unsupported("FAST sign-in tokens") }
         let mechanisms = offeredMechanisms()
         guard let credential else { throw Failure.noSharedMechanism(offered: mechanisms) }
+        // A login token is spent by the server on first use. Without SASL2
+        // there is no FAST token to take its place, and the device would be
+        // signed in once and never again.
+        if case .loginToken = credential { throw Failure.unsupported("FAST sign-in tokens") }
         try await authenticate(jid: jid, credential: credential, mechanisms: mechanisms)
-        if !credential.isReusable { self.credential = nil }
         try await openStream(to: jid.domain, from: from) // §6.4.6: restart after SASL success
         if purpose == .session { try await bindResource() }
         return mechanisms
@@ -311,7 +314,8 @@ public actor XMPPSession {
         // A FAST token is only worth having if it can be kept and the same
         // user-agent id presented next time.
         let keepsTokens = fastStore != nil && userAgent != nil
-        let requestToken = keepsTokens ? HT.supported.first(where: { offer.fastMechanisms.contains($0) }) : nil
+        let fastMechanism = HT.supported.first(where: { offer.fastMechanisms.contains($0) })
+        let requestToken = keepsTokens ? fastMechanism : nil
 
         let saved = keepsTokens ? fastStore?.loadFASTToken(for: jid.bare) : nil
         let fastUsable = saved.map { offer.fastMechanisms.contains($0.mechanism) && HT.supported.contains($0.mechanism) } ?? false
@@ -339,6 +343,11 @@ public actor XMPPSession {
             throw Failure.unsupported("FAST sign-in tokens")
         }
         guard let credential else { throw Failure.noSharedMechanism(offered: offer.mechanisms) }
+        // A login token is spent by the server on first use, so it is only
+        // sent to a server that can hand the device a FAST token in its place.
+        if case .loginToken = credential, fastMechanism == nil {
+            throw Failure.unsupported("FAST sign-in tokens")
+        }
         guard let mechanism = Mechanism.choose(for: credential, from: offer.mechanisms) else {
             throw Failure.noSharedMechanism(offered: offer.mechanisms)
         }
