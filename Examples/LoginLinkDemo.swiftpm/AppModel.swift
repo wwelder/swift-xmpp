@@ -27,7 +27,7 @@ final class AppModel {
     /// The account this device may hold a FAST token for, connected or not:
     /// after a sign-in that failed (offline, say) the token stays, and the
     /// next launch signs in with it. Signing out, or confirming a new link,
-    /// invalidates that token on the server and deletes it here first.
+    /// deletes that token here first and then invalidates it on the server.
     private(set) var storedAccount: String? = UserDefaults.standard.string(forKey: "account")
 
     private let store = KeychainFASTStore()
@@ -89,10 +89,19 @@ final class AppModel {
         phase = .signingIn
         // Whatever this device holds for an earlier account goes first,
         // whether that account is connected or not.
-        await forgetAccount()
+        let pending = await forgetLocally()
         // Recorded before connecting: a FAST token can be saved before a
         // later step fails, and Sign out must then still find it.
         remember(link.jid.bare)
+        if pending?.jid == link.jid {
+            // The same account again: the server hears that the old token is
+            // gone before this installation asks it for a new one.
+            await tellServer(pending)
+        } else {
+            // Another account: a slow or silent server for the old one must
+            // not hold up this sign-in.
+            Task { await tellServer(pending) }
+        }
         await connect(link.jid, credential: link.credential)
     }
 
@@ -114,27 +123,40 @@ final class AppModel {
 
     func signOut() async {
         phase = .signedOut
-        await forgetAccount()
+        await tellServer(await forgetLocally())
     }
 
-    /// Forget the stored account here at once, then invalidate its FAST
-    /// token on the server, with or without an open session. The library
-    /// takes the token off the device before it waits for the server, so a
-    /// slow server or an app quit mid-way leaves nothing to sign in with.
-    private func forgetAccount() async {
+    /// A FAST token this device has already forgotten, which the server
+    /// must still be told to forget.
+    private struct PendingSignOut {
+        let jid: JID
+        let token: FASTToken
+    }
+
+    /// Forget the stored account on this device at once, with or without an
+    /// open session: close the session and take the FAST token out of the
+    /// Keychain. Nothing here waits for the server, so an app quit at any
+    /// later point leaves nothing to sign in with.
+    private func forgetLocally() async -> PendingSignOut? {
         let open = session
         let kept = storedAccount.flatMap(JID.init)
         session = nil
         signedInAccount = nil
         remember(nil)
-        if let open {
-            try? await open.signOut()
-        } else if let kept {
-            try? await XMPPSession.invalidateFASTToken(
-                for: kept, store: store, userAgent: userAgent, connectHost: connectHost,
-                connectPort: connectPort, trustedCertificates: trustedCertificates
-            )
-        }
+        await open?.disconnect()
+        guard let kept, let token = store.loadFASTToken(for: kept.bare) else { return nil }
+        store.deleteFASTToken(for: kept.bare)
+        return PendingSignOut(jid: kept, token: token)
+    }
+
+    /// Have the server invalidate a token the device has already forgotten.
+    /// A token it never hears about expires on its own.
+    private func tellServer(_ pending: PendingSignOut?) async {
+        guard let pending else { return }
+        try? await XMPPSession.invalidateFASTToken(
+            pending.token, for: pending.jid, userAgent: userAgent, connectHost: connectHost,
+            connectPort: connectPort, trustedCertificates: trustedCertificates
+        )
     }
 
     private func remember(_ account: String?) {
