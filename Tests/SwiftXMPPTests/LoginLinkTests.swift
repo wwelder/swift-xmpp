@@ -235,6 +235,23 @@ final class FASTSignOutTests: XCTestCase {
     }
 }
 
+final class ConnectionSettingsTests: XCTestCase {
+    /// A port out of range is refused before any connection, not a crash.
+    func testAPortOutOfRangeIsRefused() async throws {
+        let jid = try XCTUnwrap(JID("juliet@capulet.lit"))
+        for port in [0, -1, 65536, Int.max] {
+            do {
+                _ = try await XMPPSession().connect(
+                    jid: jid, credential: .password("x"), connectHost: "127.0.0.1", connectPort: port
+                )
+                XCTFail("port \(port) should be refused")
+            } catch StreamTransport.Failure.cannotConnect(_, let refused) {
+                XCTAssertEqual(refused, port)
+            }
+        }
+    }
+}
+
 private final class Flag: @unchecked Sendable {
     private let lock = NSLock()
     private var isSet = false
