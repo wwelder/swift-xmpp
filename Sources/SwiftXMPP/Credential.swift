@@ -37,9 +37,23 @@ public enum Credential: Sendable {
     /// to send one over an unencrypted stream.
     case token(String)
 
+    /// A one-time token from a login link (`urn:xmpp:login-link:0`), sent once
+    /// as the PLAIN password over TLS. PLAIN because the server holds no SCRAM
+    /// form of a secret it minted a minute ago. Used for exactly one sign-in:
+    /// the session never keeps it for reconnecting, and a caller that passes a
+    /// `FASTTokenStore` gets the device's own token in the same exchange.
+    case loginToken(String)
+
     var isBearerToken: Bool {
         if case .token = self { return true }
         return false
+    }
+
+    /// Whether the session may present this credential again after a dropped
+    /// connection. A login token is spent the moment it succeeds.
+    var isReusable: Bool {
+        if case .loginToken = self { return false }
+        return true
     }
 }
 
@@ -77,6 +91,23 @@ enum Mechanism: String, CaseIterable {
             return usable.first { $0.scramVariant != nil } ?? usable.first { $0 == .plain }
         case .token:
             return usable.first { $0 == .oauthBearer } ?? usable.first { $0 == .xOAuth2 }
+        case .loginToken:
+            return usable.first { $0 == .plain }
+        }
+    }
+
+    /// The SASL initial response for a mechanism that carries the secret
+    /// verbatim. Nil for SCRAM, which has its own exchange, and for a
+    /// credential the mechanism does not take.
+    static func initialResponse(_ mechanism: Mechanism, credential: Credential, jid: JID) -> Data? {
+        switch (mechanism, credential) {
+        case let (.plain, .password(secret)), let (.plain, .loginToken(secret)), let (.xOAuth2, .token(secret)):
+            // RFC 4616: authzid NUL authcid NUL passwd, with an empty authzid.
+            return Data("\u{00}\(jid.local)\u{00}\(secret)".utf8)
+        case let (.oauthBearer, .token(token)):
+            return Data("n,a=\(jid.local)@\(jid.domain),\u{01}auth=Bearer \(token)\u{01}\u{01}".utf8)
+        default:
+            return nil
         }
     }
 }

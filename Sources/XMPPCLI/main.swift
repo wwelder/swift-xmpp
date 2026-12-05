@@ -21,6 +21,14 @@ final class MemoryStore: OMEMOKeyStore {
 
 func env(_ key: String) -> String { ProcessInfo.processInfo.environment[key] ?? "" }
 
+// Login Links commands (see LoginLinkCommands.swift). Without one, this is the
+// OMEMO interop harness below.
+let commandArguments = Array(CommandLine.arguments.dropFirst())
+if let command = commandArguments.first, LoginLinkCommands.names.contains(command) {
+    Task { exit(await LoginLinkCommands.run(commandArguments)) }
+    RunLoop.main.run()
+}
+
 let jid = env("XMPP_JID")                 // e.g. alice@localhost
 let password = env("XMPP_PASSWORD")
 let pin = ProcessInfo.processInfo.environment["XMPP_PIN"]
