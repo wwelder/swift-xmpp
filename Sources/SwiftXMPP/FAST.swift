@@ -46,6 +46,20 @@ public protocol FASTTokenStore: AnyObject {
     func deleteFASTToken(for account: String)
 }
 
+/// One token for the length of one invalidation, so the caller's store can be
+/// emptied before the server is asked.
+final class MemoryFASTStore: FASTTokenStore {
+    private var tokens: [String: FASTToken]
+
+    init(_ token: FASTToken, for account: String) {
+        tokens = [account: token]
+    }
+
+    func loadFASTToken(for account: String) -> FASTToken? { tokens[account] }
+    func saveFASTToken(_ token: FASTToken, for account: String) { tokens[account] = token }
+    func deleteFASTToken(for account: String) { tokens[account] = nil }
+}
+
 /// The SASL2 `<user-agent/>` (XEP-0388). `id` identifies this installation to
 /// the server and must stay the same across launches: FAST tokens are bound
 /// to it, so a new id is a new device with no token.

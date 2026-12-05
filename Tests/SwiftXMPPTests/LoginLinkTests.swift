@@ -211,3 +211,71 @@ final class SASL2Tests: XCTestCase {
         XCTAssertEqual(SASL2.failureCondition(element), "not-authorized")
     }
 }
+
+final class FASTSignOutTests: XCTestCase {
+    /// Signing out must take the token off the device before the server
+    /// answers: a slow or silent server, or an app quit while waiting, must
+    /// not leave a credential behind.
+    func testTheTokenLeavesTheStoreBeforeTheServerAnswers() async throws {
+        let server = try SilentServer()
+        defer { server.close() }
+        let jid = try XCTUnwrap(JID("juliet@capulet.lit"))
+        let store = MemoryFASTStore(FASTToken(token: "t", mechanism: "HT-SHA-256-NONE", expiry: nil), for: jid.bare)
+        let finished = Flag()
+        let port = server.port
+        let signOut = Task {
+            defer { finished.set() }
+            try? await XMPPSession.invalidateFASTToken(
+                for: jid, store: store, userAgent: UserAgent(id: UUID(), software: "test"),
+                connectHost: "127.0.0.1", connectPort: port
+            )
+        }
+        defer { signOut.cancel() }
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(finished.value, "the server never answers, so the sign-out should still be waiting")
+        XCTAssertNil(store.loadFASTToken(for: jid.bare))
+    }
+}
+
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isSet = false
+    var value: Bool { lock.withLock { isSet } }
+    func set() { lock.withLock { isSet = true } }
+}
+
+/// A TCP server on 127.0.0.1 that lets connections in (the kernel completes
+/// them into the backlog) and never says a word.
+private final class SilentServer {
+    let port: Int
+    private var fd: Int32
+
+    init() throws {
+        let socketFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard socketFD >= 0 else { throw POSIXError(.EIO) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let listening = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                bind(socketFD, generic, length) == 0 && listen(socketFD, 8) == 0
+                    && getsockname(socketFD, generic, &length) == 0
+            }
+        }
+        guard listening else {
+            Darwin.close(socketFD)
+            throw POSIXError(.EADDRNOTAVAIL)
+        }
+        fd = socketFD
+        port = Int(UInt16(bigEndian: address.sin_port))
+    }
+
+    func close() {
+        if fd >= 0 { Darwin.close(fd) }
+        fd = -1
+    }
+
+    deinit { close() }
+}
