@@ -68,6 +68,12 @@ public struct LoginLink: Equatable, Sendable {
     private static let notInDomainpart = CharacterSet(charactersIn: "@/")
         .union(.whitespacesAndNewlines).union(.controlCharacters)
 
+    /// A final dot is not part of a domain (RFC 7622 §3.2): `capulet.lit.`
+    /// is `capulet.lit`.
+    private static func withoutFinalDot(_ domain: String) -> String {
+        domain.hasSuffix(".") ? String(domain.dropLast()) : domain
+    }
+
     /// The credential to connect with, preferring the token.
     public var credential: Credential {
         if let token { return .loginToken(token) }
@@ -115,7 +121,7 @@ public struct LoginLink: Equatable, Sendable {
               local.rangeOfCharacter(from: Self.notInLocalpart) == nil,
               let domain = String(bare[bare.index(after: at)...]).removingPercentEncoding, !domain.isEmpty,
               domain.rangeOfCharacter(from: Self.notInDomainpart) == nil,
-              let jid = JID("\(local)@\(domain.lowercased())") else {
+              let jid = JID("\(local)@\(Self.withoutFinalDot(domain).lowercased())") else {
             throw ParseError.noAccount
         }
 
