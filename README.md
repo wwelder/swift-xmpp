@@ -84,7 +84,7 @@ _ = try await session.connect(
 // Next launch: no credential, the device's FAST token.
 _ = try await session.connect(jid: jid, credential: nil, fastStore: keychainStore, userAgent: agent)
 
-// A signed-in device shows a code.
+// A signed-in device shows a code, and hides it at `expires`.
 let (uri, expires) = try await session.createLoginLink()
 
 // Sign out: the server forgets the token, and so does the store.
@@ -101,9 +101,10 @@ try await XMPPSession.invalidateFASTToken(token, for: jid, userAgent: agent)
 A login token needs a `FASTTokenStore` and a `UserAgent`, and is sent only
 over SASL2, to a server that offers FAST with `HT-SHA-256-NONE`. Otherwise
 `connect` fails before the token leaves the device, and the link is not
-spent. Tokens are kept under `JID.bare`, which is lowercased, so the case of
-an address does not matter. A caller that passes neither a login token nor a
-FAST store signs in as it always did, with RFC 6120 SASL.
+spent. Tokens are kept under `JID.bare`, which is lowercased and has no
+final dot, so `Alice@Example.org.` and `alice@example.org` are one account.
+A caller that passes neither a login token nor a FAST store signs in as it
+always did, with RFC 6120 SASL.
 
 A link is never a reason to connect somewhere: only the account is read from
 it. The server is the account's domain (or a `connectHost` your app was
