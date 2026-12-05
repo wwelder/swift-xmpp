@@ -98,7 +98,13 @@ enum LoginLinkCommands {
         let store = FileFASTStore(path: env("XMPP_STATE") ?? "xmpp-cli-state.json")
         let agent = UserAgent(id: store.userAgentID, software: "xmpp-cli", device: ProcessInfo.processInfo.hostName)
         let host = env("XMPP_CONNECT_HOST")
-        let port = env("XMPP_CONNECT_PORT").flatMap(Int.init) ?? 5222
+        let port: Int
+        if let raw = env("XMPP_CONNECT_PORT") {
+            guard let parsed = Int(raw) else { say("ERROR XMPP_CONNECT_PORT is not a number"); return 2 }
+            port = parsed
+        } else {
+            port = 5222
+        }
         let anchors = trustedCertificates()
 
         func connect(_ jid: JID, _ credential: Credential?) async throws -> XMPPSession {
