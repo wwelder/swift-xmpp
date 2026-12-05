@@ -43,6 +43,16 @@ final class LoginLinkParsingTests: XCTestCase {
     func testBareIsTheCanonicalAccount() throws {
         XCTAssertEqual(try XCTUnwrap(JID("Juliet@Capulet.LIT")).bare, "juliet@capulet.lit")
         XCTAssertEqual(try XCTUnwrap(JID("Juliet@Capulet.LIT")).bare, try XCTUnwrap(JID("juliet@capulet.lit")).bare)
+        // A final dot is not part of the domain (RFC 7622 §3.2).
+        XCTAssertEqual(try XCTUnwrap(JID("juliet@capulet.lit.")).bare, "juliet@capulet.lit")
+    }
+
+    /// A link's domain loses its final dot, and a domain that is only a dot
+    /// is no account.
+    func testFinalDotInALinkDomain() throws {
+        let link = try LoginLink(parsing: "xmpp:juliet@capulet.lit.?login;token=abc")
+        XCTAssertEqual(link.jid.domain, "capulet.lit")
+        XCTAssertThrowsError(try LoginLink(parsing: "xmpp:juliet@.?login;token=abc"))
     }
 
     /// Existing practice carries the real password. Accepted, flagged, and

@@ -94,7 +94,8 @@ enum LoginLinkCommands {
     /// A bare JID argument. A full JID (with a resource, as `SIGNED_IN`
     /// prints) is refused rather than read as a domain containing "/".
     private static func account(_ raw: String) -> JID? {
-        guard !raw.contains("/"), !raw.contains(where: \.isWhitespace) else { return nil }
+        guard !raw.contains("/"), !raw.contains(where: \.isWhitespace),
+              raw.filter({ $0 == "@" }).count == 1 else { return nil }
         return JID(raw)
     }
 
