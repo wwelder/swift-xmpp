@@ -697,10 +697,9 @@ public actor XMPPSession {
     private func enableStreamManagement() async {
         guard features?.firstDescendant(xmlns: Namespace.streamManagement) != nil else { return }
         transport.send(management.enableRequest)
-        guard let reply = try? await waitForElement({
-            $0.xmlns == Namespace.streamManagement
-        }), reply.name == "enabled" else { return }
-        management.handleEnabled(reply)
+        // <enabled/> is applied the moment it arrives (see deliver); this
+        // only waits for the answer, whichever it is.
+        _ = try? await waitForElement { $0.xmlns == Namespace.streamManagement }
     }
 
     /// Tell the server whether anyone is looking.
@@ -1073,11 +1072,9 @@ public actor XMPPSession {
             throw Failure.unexpected("the session could not be resumed")
         }
 
-        // Anything the server never saw goes out again. This is the payoff:
-        // messages sent into a dying connection are not silently lost.
-        for stanza in management.handleResumed(reply) {
-            transport.send(stanza)
-        }
+        // Anything the server never saw has gone out again already, as
+        // <resumed/> arrived (see deliver). This is the payoff: messages sent
+        // into a dying connection are not silently lost.
         // Re-assert client state. A resumed session may or may not have kept
         // it, and a client that assumes "active" wakes for everything while a
         // client that assumes "inactive" goes quiet in the foreground.
@@ -1105,20 +1102,37 @@ public actor XMPPSession {
     }
 
     private func deliver(_ element: Stanza) {
-        // Only the two elements that are pure bookkeeping are handled here and
-        // dropped. Everything else in this namespace - `enabled`, `resumed`,
-        // `failed` - is part of a negotiation something is waiting for, and
-        // swallowing it deadlocks the session.
-        if element.xmlns == Namespace.streamManagement,
-           element.name == "r" || element.name == "a" {
-            if element.name == "r" {
+        // The two elements that are pure bookkeeping are handled here and
+        // dropped. `enabled` and `resumed` are applied here and then passed
+        // on, and `failed` is passed on as it is: each is part of a
+        // negotiation something is waiting for, and swallowing it deadlocks
+        // the session.
+        if element.xmlns == Namespace.streamManagement {
+            switch element.name {
+            case "r":
                 // The server wants to know where we are. Answering promptly is
                 // what keeps its own queue from growing.
                 transport.send(management.ackResponse)
-            } else {
+                return
+            case "a":
                 management.acknowledge(through: UInt32(element["h"] ?? "") ?? 0)
+                return
+            case "enabled":
+                // Applied here, in the order the elements arrived, and not
+                // when the waiting negotiation next runs: a stanza in the same
+                // read as <enabled/> must be counted, and so must a reply the
+                // client sends to it.
+                management.handleEnabled(element)
+            case "resumed":
+                // Likewise, and the replay goes out here too: the server's
+                // resent stanzas often share the read, and a reply to one of
+                // them must follow the replay rather than overtake it.
+                for stanza in management.handleResumed(element) {
+                    transport.send(stanza)
+                }
+            default:
+                break
             }
-            return
         }
         // Counted before it is acted on: `h` means "received and handled", and
         // a stanza that throws on the way to a handler was still received.
