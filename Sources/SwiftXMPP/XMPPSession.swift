@@ -330,11 +330,12 @@ public actor XMPPSession {
                     use: purpose == .invalidateFAST ? .invalidate : .signIn
                 )
             } catch Failure.authenticationRejected(let condition) {
-                // Revoked, expired, or issued to another installation: it will
-                // never work again, and the next attempt uses the credential,
-                // if the caller gave one. A temporary failure says nothing
-                // about the token, so it is kept for the next attempt.
-                if condition != "temporary-auth-failure" {
+                // Deleted only when the server says the token itself is no
+                // good: revoked, expired, or issued to another installation.
+                // Any other condition (a temporary failure, a mechanism or
+                // policy problem) says nothing about the token, so it is kept
+                // for the next attempt.
+                if Self.rejectsTheToken.contains(condition) {
                     fastStore?.deleteFASTToken(for: jid.bare)
                 }
                 throw Failure.authenticationRejected(condition)
@@ -405,6 +406,9 @@ public actor XMPPSession {
         if !credential.isReusable { self.credential = nil }
         try await finishSASL2(success, jid: jid, purpose: purpose, spentLoginToken: isLoginToken)
     }
+
+    /// SASL conditions that mean a FAST token will never work again.
+    static let rejectsTheToken: Set<String> = ["not-authorized", "credentials-expired"]
 
     /// One FAST exchange (XEP-0484 with HT-SHA-256-NONE). The server must
     /// prove it holds the token too, or it is not the server that issued it.
