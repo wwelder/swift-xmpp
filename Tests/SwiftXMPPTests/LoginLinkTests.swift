@@ -1,0 +1,208 @@
+//
+// SwiftXMPP — an XMPP client core written from the specifications.
+// Copyright (C) 2026 Baseco.
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by the
+// Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details. You should have received a copy of it in the LICENSE file.
+//
+
+import XCTest
+@testable import SwiftXMPP
+
+final class LoginLinkParsingTests: XCTestCase {
+    func testTokenLink() throws {
+        let link = try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=EXAMPLE-LOGIN-TOKEN")
+        XCTAssertEqual(link.jid.bare, "juliet@capulet.lit")
+        XCTAssertEqual(link.token, "EXAMPLE-LOGIN-TOKEN")
+        XCTAssertNil(link.password)
+        guard case .loginToken = link.credential else { return XCTFail("expected a login token") }
+    }
+
+    /// The whole point of the no-host rule: whoever made the code must not be
+    /// able to choose the server this device talks to.
+    func testConnectionDetailsAreNeverTaken() throws {
+        let link = try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=abc;host=evil.example;port=443;pin=00ff")
+        XCTAssertEqual(link.jid.domain, "capulet.lit")
+        XCTAssertEqual(link.token, "abc")
+    }
+
+    func testPercentDecodingAndCase() throws {
+        let link = try LoginLink(parsing: "  XMPP:j%C3%BCliet@Capulet.LIT?login;token=abc\n")
+        XCTAssertEqual(link.jid.local, "jüliet")
+        XCTAssertEqual(link.jid.domain, "capulet.lit")
+    }
+
+    /// Existing practice carries the real password. Accepted, flagged, and
+    /// never preferred over a token.
+    func testPasswordKey() throws {
+        let password = try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;password=r0meo")
+        XCTAssertNil(password.token)
+        XCTAssertEqual(password.password, "r0meo")
+        let both = try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;password=r0meo;token=abc")
+        XCTAssertEqual(both.token, "abc")
+        XCTAssertNil(both.password)
+    }
+
+    func testFirstOccurrenceOfAKeyWins() throws {
+        let link = try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=first;token=second")
+        XCTAssertEqual(link.token, "first")
+    }
+
+    func testResourceFragmentAndAuthorityAreIgnored() throws {
+        XCTAssertEqual(try LoginLink(parsing: "xmpp:juliet@capulet.lit/balcony?login;token=a").jid.bare, "juliet@capulet.lit")
+        XCTAssertEqual(try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=a#frag").token, "a")
+        XCTAssertEqual(try LoginLink(parsing: "xmpp://romeo@montague.lit/juliet@capulet.lit?login;token=a").jid.bare, "juliet@capulet.lit")
+    }
+
+    func testWhatIsNotALoginLink() {
+        XCTAssertThrowsError(try LoginLink(parsing: "https://capulet.lit/?login;token=a")) {
+            XCTAssertEqual($0 as? LoginLink.ParseError, .notAnXMPPURI)
+        }
+        XCTAssertThrowsError(try LoginLink(parsing: "xmpp:capulet.lit?login;token=a")) {
+            XCTAssertEqual($0 as? LoginLink.ParseError, .noAccount)
+        }
+        XCTAssertThrowsError(try LoginLink(parsing: "xmpp:juliet@capulet.lit?join;token=a")) {
+            XCTAssertEqual($0 as? LoginLink.ParseError, .notALoginLink)
+        }
+        XCTAssertThrowsError(try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=")) {
+            XCTAssertEqual($0 as? LoginLink.ParseError, .noCredential)
+        }
+    }
+}
+
+final class LoginTokenMechanismTests: XCTestCase {
+    /// A one-time token has no SCRAM form on the server and is not an OAuth
+    /// token either: PLAIN or nothing.
+    func testLoginTokenUsesPlainOnly() {
+        XCTAssertEqual(Mechanism.choose(for: .loginToken("t"), from: ["SCRAM-SHA-256", "PLAIN"]), .plain)
+        XCTAssertNil(Mechanism.choose(for: .loginToken("t"), from: ["SCRAM-SHA-256", "OAUTHBEARER"]))
+    }
+
+    func testPlainInitialResponse() {
+        let jid = JID("juliet@capulet.lit")!
+        XCTAssertEqual(
+            Mechanism.initialResponse(.plain, credential: .loginToken("one-time"), jid: jid)?.base64EncodedString(),
+            "AGp1bGlldABvbmUtdGltZQ=="
+        )
+    }
+
+    /// The bug this replaces: a password on a PLAIN-only server was routed to
+    /// the bearer-token path and refused there.
+    func testPasswordCanUsePlainWhenNothingElseIsOffered() {
+        let jid = JID("juliet@capulet.lit")!
+        XCTAssertEqual(Mechanism.choose(for: .password("p"), from: ["PLAIN"]), .plain)
+        XCTAssertNotNil(Mechanism.initialResponse(.plain, credential: .password("p"), jid: jid))
+        XCTAssertNil(Mechanism.initialResponse(.plain, credential: .token("t"), jid: jid))
+    }
+
+    func testLoginTokenIsNeverReused() {
+        XCTAssertFalse(Credential.loginToken("t").isReusable)
+        XCTAssertTrue(Credential.password("p").isReusable)
+    }
+}
+
+final class FASTTests: XCTestCase {
+    private func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+
+    /// draft-ietf-kitten-sasl-ht, as ejabberd implements HT-SHA-256-NONE:
+    /// authcid NUL HMAC(token, "Initiator"); the server answers with
+    /// HMAC(token, "Responder").
+    func testHTVectors() {
+        let initial = HT.initialResponse(username: "juliet", token: "s3cr3t-fast-token")
+        XCTAssertEqual(initial.prefix(7), Data("juliet".utf8) + Data([0]))
+        XCTAssertEqual(hex(initial.dropFirst(7)), "ee19d5cd621f2ea88e7c4d31a1802d05b2c60d5e495ac631422457cdcf9d42cd")
+        XCTAssertEqual(hex(HT.expectedServerData(token: "s3cr3t-fast-token")),
+                       "5ff8fded1530dee611bcb0f8fb0c2888c13923966502cb3e5eeb148de5ac8e64")
+    }
+}
+
+private struct NoElement: Error {}
+
+final class SASL2Tests: XCTestCase {
+    private func parse(_ xml: String) throws -> Stanza {
+        var parser = StreamParser()
+        let events = try parser.feed(Data(("<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'>" + xml).utf8))
+        for case let .element(element) in events { return element }
+        throw NoElement()
+    }
+
+    /// Stream features as ejabberd 26.09 sends them to a stream that names
+    /// its account in `from`.
+    func testOfferFromRealFeatures() throws {
+        let features = try parse("""
+        <stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>PLAIN</mechanism>\
+        <mechanism>SCRAM-SHA-256</mechanism></mechanisms><authentication xmlns='urn:xmpp:sasl:2'>\
+        <mechanism>PLAIN</mechanism><mechanism>SCRAM-SHA-256</mechanism><mechanism>SCRAM-SHA-1</mechanism>\
+        <inline><bind xmlns='urn:xmpp:bind:0'><inline><feature var='urn:xmpp:sm:3'/></inline></bind>\
+        <sm xmlns='urn:xmpp:sm:3'/><fast xmlns='urn:xmpp:fast:0'><mechanism>HT-SHA-256-NONE</mechanism>\
+        <mechanism>HT-SHA-256-EXPR</mechanism></fast></inline></authentication></stream:features>
+        """)
+        let offer = try XCTUnwrap(SASL2.Offer(features: features))
+        XCTAssertEqual(offer.mechanisms, ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-1"])
+        XCTAssertEqual(offer.fastMechanisms, ["HT-SHA-256-NONE", "HT-SHA-256-EXPR"])
+        XCTAssertTrue(offer.bind2)
+        XCTAssertTrue(offer.inlineStreamManagement)
+    }
+
+    func testNoOfferWithoutSASL2() throws {
+        let features = try parse("<stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>PLAIN</mechanism></mechanisms></stream:features>")
+        XCTAssertNil(SASL2.Offer(features: features))
+    }
+
+    func testAuthenticateWithTokenRequestAndBind() {
+        let agent = UserAgent(id: UUID(uuidString: "D4565FA7-4D72-4749-B3D3-740EDBF87770")!, software: "Demo", device: "Tablet")
+        let element = SASL2.authenticate(
+            mechanism: "PLAIN", initialResponse: Data("\u{0}juliet\u{0}one-time".utf8),
+            userAgent: agent, bindTag: "Demo", requestFASTToken: "HT-SHA-256-NONE"
+        )
+        XCTAssertEqual(element.xmlns, "urn:xmpp:sasl:2")
+        XCTAssertEqual(element["mechanism"], "PLAIN")
+        XCTAssertEqual(element.childText("initial-response"), "AGp1bGlldABvbmUtdGltZQ==")
+        XCTAssertEqual(element.child("user-agent")?["id"], "d4565fa7-4d72-4749-b3d3-740edbf87770")
+        XCTAssertEqual(element.child("bind", xmlns: "urn:xmpp:bind:0")?.childText("tag"), "Demo")
+        XCTAssertEqual(element.child("request-token", xmlns: "urn:xmpp:fast:0")?["mechanism"], "HT-SHA-256-NONE")
+        XCTAssertNil(element.child("fast", xmlns: "urn:xmpp:fast:0"))
+    }
+
+    func testInvalidateMarksTheFastElement() {
+        let agent = UserAgent(id: UUID(), software: "Demo")
+        let element = SASL2.authenticate(
+            mechanism: "HT-SHA-256-NONE", initialResponse: Data([1]), userAgent: agent,
+            bindTag: nil, requestFASTToken: nil, fast: .invalidate
+        )
+        XCTAssertEqual(element.child("fast", xmlns: "urn:xmpp:fast:0")?["invalidate"], "true")
+        XCTAssertNil(element.child("bind", xmlns: "urn:xmpp:bind:0"))
+    }
+
+    /// The success element as ejabberd 26.09 sends it, token value replaced.
+    func testSuccessWithFastTokenAndBind() throws {
+        let element = try parse("""
+        <success xmlns='urn:xmpp:sasl:2'><token xmlns='urn:xmpp:fast:0' token='EXAMPLE' expiry='2027-01-04T09:37:51Z'/>\
+        <bound xmlns='urn:xmpp:bind:0'/><additional-data/>\
+        <authorization-identifier>alice@login-link.test/e2e.+eIZUtSfy0</authorization-identifier></success>
+        """)
+        let success = SASL2.Success(element, fastMechanism: "HT-SHA-256-NONE")
+        XCTAssertEqual(success.authorizationIdentifier, "alice@login-link.test/e2e.+eIZUtSfy0")
+        XCTAssertTrue(success.bound)
+        XCTAssertEqual(success.additionalData, Data())
+        XCTAssertEqual(success.fastToken?.token, "EXAMPLE")
+        XCTAssertEqual(success.fastToken?.mechanism, "HT-SHA-256-NONE")
+        XCTAssertEqual(success.fastToken?.expiry, ISO8601DateFormatter().date(from: "2027-01-04T09:37:51Z"))
+    }
+
+    /// ejabberd puts <text/> before the condition; the condition is what counts.
+    func testFailureCondition() throws {
+        let element = try parse("""
+        <failure xmlns='urn:xmpp:sasl:2'><text xml:lang='en'>Invalid username or password</text>\
+        <not-authorized xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/></failure>
+        """)
+        XCTAssertEqual(SASL2.failureCondition(element), "not-authorized")
+    }
+}

@@ -30,6 +30,9 @@ capabilities.services         // disco#items
 | XEP-0280 | message carbons |
 | XEP-0352 | client state indication |
 | XEP-0357 | push registration (the client's half) |
+| XEP-0388 / 0386 | SASL2 and Bind 2: authenticate and bind in one round trip |
+| XEP-0484 | FAST: a per-device sign-in token, kept by a store you supply, invalidated on sign-out |
+| Login Links | sign in with a one-time token from an `xmpp:…?login;token=…` link, usually a QR code |
 
 STARTTLS is why the transport uses CFStream rather than Network.framework:
 `NWConnection` fixes its security parameters at creation and cannot upgrade a
@@ -57,6 +60,45 @@ written from the published Signal specifications and the XEP. It is not done
 until it has exchanged messages with an existing OMEMO client, and the tests
 say so.
 
+## Login Links
+
+A device that is signed in asks its server for a one-time link and shows it
+as a QR code. A new device scans it, asks its user to confirm the account,
+and signs in once with the token. In the same SASL2 exchange it receives a
+FAST token of its own, which it uses from then on and invalidates when the
+user signs out. No password is typed or sent. The protocol is specified in
+[xmpp-login-link](https://github.com/wwelder/xmpp-login-link), which also has
+a reference module for ejabberd.
+
+```swift
+// The new device: parse, show link.jid to the user, then on their yes:
+let link = try LoginLink(parsing: scannedText)
+_ = try await session.connect(
+    jid: link.jid, credential: link.credential,
+    fastStore: keychainStore, userAgent: UserAgent(id: installationID, software: "MyApp")
+)
+
+// Next launch: no credential, the device's FAST token.
+_ = try await session.connect(jid: jid, credential: nil, fastStore: keychainStore, userAgent: agent)
+
+// A signed-in device shows a code.
+let (uri, expires) = try await session.createLoginLink()
+
+// Sign out: the server forgets the token, and so does the store.
+try await session.signOut()
+```
+
+A link is never a reason to connect somewhere: only the account is read from
+it. The server is the account's domain (or a `connectHost` your app was
+configured with), and its certificate is checked against that domain.
+`trustedCertificates` adds anchors for a private CA without turning that
+check off.
+
+`Examples/LoginLinkDemo.swiftpm` is an iOS app showing the whole flow: scan or
+paste, confirm, sign in, show a code, sign out. `xmpp-cli` runs the same flow
+from a terminal (`login-link`, `fast`, `create-link`, `sign-out`; see
+`Sources/XMPPCLI/LoginLinkCommands.swift`).
+
 ## Two decisions worth knowing about
 
 **The server is authenticated too.** SCRAM is mutual: after the exchange the
@@ -67,8 +109,10 @@ mutual half is silently gone.
 
 **Certificates are validated.** A client that talks to servers run by strangers
 has to verify them; accepting any certificate exposes the SASL exchange to
-anyone on the path. Pinning is supported for the self-hosted case, where a
-private CA is normal, and is explicit rather than a blanket opt-out.
+anyone on the path. The name checked is the JID's domain, wherever the
+connection actually goes. Extra CA anchors and pinning are supported for the
+self-hosted case, where a private CA is normal; both are explicit rather than
+a blanket opt-out.
 
 ## Provenance
 
