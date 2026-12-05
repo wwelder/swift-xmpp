@@ -262,6 +262,17 @@ final class FASTSignOutTests: XCTestCase {
     }
 }
 
+final class LinkExpiryTests: XCTestCase {
+    /// XEP-0082 allows fractional seconds; a server that sends them must not
+    /// leave the code without an expiry.
+    func testExpiryWithAndWithoutFractionalSeconds() throws {
+        let whole = try XCTUnwrap(XMPPSession.parseDateTime("2026-12-05T10:05:00Z"))
+        let fractional = try XCTUnwrap(XMPPSession.parseDateTime("2026-12-05T10:05:00.250Z"))
+        XCTAssertEqual(fractional.timeIntervalSince(whole), 0.25, accuracy: 0.001)
+        XCTAssertNil(XMPPSession.parseDateTime("soon"))
+    }
+}
+
 final class LoginTokenUseTests: XCTestCase {
     /// Without a store the device could keep nothing in place of the token,
     /// so the link must not be spent: refused before any connection.
