@@ -15,24 +15,26 @@
 
 import Foundation
 
-/// SASL2 (XEP-0388) with Bind 2 (XEP-0386) and FAST (XEP-0484): the elements
-/// on the wire, kept apart from the session so they can be tested without one.
+/// SASL2 (XEP-0388) and FAST (XEP-0484): the elements on the wire, kept apart
+/// from the session so they can be tested without one.
 ///
 /// SASL2 matters here for one reason above the others: it lets a single
 /// exchange both authenticate and hand the device its own long-lived token.
 /// That is what turns a one-time login link into a signed-in device without
 /// the device ever holding the account's password.
+///
+/// Bind 2 (XEP-0386) is deliberately not requested. A server binding that
+/// way clears the account's offline messages without sending them, expecting
+/// the client to fetch them from its archive (XEP-0313), which this library
+/// does not do yet. The resource is bound the RFC 6120 way after SASL2.
 enum SASL2 {
     static let namespace = "urn:xmpp:sasl:2"
-    static let bindNamespace = "urn:xmpp:bind:0"
     static let fastNamespace = "urn:xmpp:fast:0"
 
     /// What the server offered in `<authentication xmlns='urn:xmpp:sasl:2'>`.
     struct Offer: Equatable {
         var mechanisms: [String]
         var fastMechanisms: [String]
-        var bind2: Bool
-        var inlineStreamManagement: Bool
 
         /// Nil when the server does not offer SASL2 on this stream. Servers
         /// may offer it only when the stream header names the account in
@@ -42,11 +44,8 @@ enum SASL2 {
                 $0.name == "authentication" && $0.xmlns == SASL2.namespace
             }) else { return nil }
             mechanisms = auth.childrenNamed("mechanism").map(\.text)
-            let inline = auth.child("inline")
-            fastMechanisms = inline?.child("fast", xmlns: SASL2.fastNamespace)?
+            fastMechanisms = auth.child("inline")?.child("fast", xmlns: SASL2.fastNamespace)?
                 .childrenNamed("mechanism").map(\.text) ?? []
-            bind2 = inline?.child("bind", xmlns: SASL2.bindNamespace) != nil
-            inlineStreamManagement = inline?.child("sm", xmlns: StreamManagement.namespace) != nil
         }
     }
 
@@ -62,7 +61,6 @@ enum SASL2 {
         mechanism: String,
         initialResponse: Data?,
         userAgent: UserAgent,
-        bindTag: String?,
         requestFASTToken: String?,
         fast: FASTUse? = nil
     ) -> Stanza {
@@ -76,9 +74,6 @@ enum SASL2 {
         var agent: [Stanza] = [Stanza("software", text: userAgent.software)]
         if let device = userAgent.device { agent.append(Stanza("device", text: device)) }
         children.append(Stanza("user-agent", ["id": userAgent.id.uuidString.lowercased()], children: agent))
-        if let bindTag {
-            children.append(Stanza("bind", ["xmlns": bindNamespace], children: [Stanza("tag", text: bindTag)]))
-        }
         if let requestFASTToken {
             children.append(Stanza("request-token", ["xmlns": fastNamespace, "mechanism": requestFASTToken]))
         }
@@ -99,12 +94,10 @@ enum SASL2 {
         var authorizationIdentifier: String?
         var additionalData: Data?
         var fastToken: FASTToken?
-        var bound: Bool
 
         init(_ element: Stanza, fastMechanism: String?) {
             authorizationIdentifier = element.childText("authorization-identifier")
             additionalData = element.child("additional-data").flatMap { decode($0.text) }
-            bound = element.child("bound", xmlns: SASL2.bindNamespace) != nil
             if let token = element.child("token", xmlns: SASL2.fastNamespace),
                let value = token["token"], !value.isEmpty {
                 fastToken = FASTToken(
