@@ -487,6 +487,11 @@ public actor XMPPSession {
         connectHost: String? = nil, connectPort: Int = 5222,
         trustedCertificates: [Data] = [], pinnedCertificateSHA256: String? = nil
     ) async throws {
+        // A setting that cannot work is reported before the token leaves the
+        // store, so a corrected retry can still tell the server.
+        guard (1...65535).contains(connectPort) else {
+            throw StreamTransport.Failure.cannotConnect(host: connectHost ?? jid.domain, port: connectPort)
+        }
         guard let token = store.loadFASTToken(for: jid.bare) else { return }
         store.deleteFASTToken(for: jid.bare)
         try await invalidateFASTToken(

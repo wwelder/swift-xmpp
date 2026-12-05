@@ -301,6 +301,23 @@ final class ConnectionSettingsTests: XCTestCase {
             }
         }
     }
+
+    /// A sign-out that cannot connect because of a bad port must leave the
+    /// token in the store, so a retry with the right port still reaches the
+    /// server.
+    func testABadPortDoesNotCostTheTokenOnSignOut() async throws {
+        let jid = try XCTUnwrap(JID("juliet@capulet.lit"))
+        let store = MemoryFASTStore(FASTToken(token: "t", mechanism: "HT-SHA-256-NONE", expiry: nil), for: jid.bare)
+        do {
+            try await XMPPSession.invalidateFASTToken(
+                for: jid, store: store, userAgent: UserAgent(id: UUID(), software: "test"),
+                connectHost: "127.0.0.1", connectPort: 65536
+            )
+            XCTFail("port 65536 should be refused")
+        } catch StreamTransport.Failure.cannotConnect {
+            XCTAssertNotNil(store.loadFASTToken(for: jid.bare))
+        }
+    }
 }
 
 private final class Flag: @unchecked Sendable {
