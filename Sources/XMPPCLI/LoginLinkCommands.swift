@@ -87,6 +87,13 @@ enum LoginLinkCommands {
         return [data]
     }
 
+    /// A JID argument with its domain lowercased, as links give it: tokens
+    /// are kept by bare JID, and `Example.org` must find the token saved for
+    /// `example.org`.
+    private static func account(_ raw: String) -> JID? {
+        JID(raw).flatMap { JID("\($0.local)@\($0.domain.lowercased())") }
+    }
+
     static func run(_ arguments: [String]) async -> Int32 {
         let store = FileFASTStore(path: env("XMPP_STATE") ?? "xmpp-cli-state.json")
         let agent = UserAgent(id: store.userAgentID, software: "xmpp-cli", device: ProcessInfo.processInfo.hostName)
@@ -124,7 +131,7 @@ enum LoginLinkCommands {
                 await session.disconnect()
 
             case "fast":
-                guard arguments.count == 2, let jid = JID(arguments[1]) else { say("usage: xmpp-cli fast <jid>"); return 2 }
+                guard arguments.count == 2, let jid = account(arguments[1]) else { say("usage: xmpp-cli fast <jid>"); return 2 }
                 guard store.loadFASTToken(for: jid.bare) != nil else { say("no FAST token for \(jid)"); return 4 }
                 let session = try await connect(jid, nil)
                 let bound = await session.boundJID ?? "?"
@@ -132,7 +139,7 @@ enum LoginLinkCommands {
                 await session.disconnect()
 
             case "create-link":
-                guard arguments.count == 2, let jid = JID(arguments[1]) else { say("usage: xmpp-cli create-link <jid>"); return 2 }
+                guard arguments.count == 2, let jid = account(arguments[1]) else { say("usage: xmpp-cli create-link <jid>"); return 2 }
                 let credential: Credential? = store.loadFASTToken(for: jid.bare) == nil
                     ? env("XMPP_PASSWORD").map(Credential.password) : nil
                 let session = try await connect(jid, credential)
@@ -142,7 +149,7 @@ enum LoginLinkCommands {
                 await session.disconnect()
 
             case "sign-out":
-                guard arguments.count == 2, let jid = JID(arguments[1]) else { say("usage: xmpp-cli sign-out <jid>"); return 2 }
+                guard arguments.count == 2, let jid = account(arguments[1]) else { say("usage: xmpp-cli sign-out <jid>"); return 2 }
                 try await XMPPSession.invalidateFASTToken(
                     for: jid, store: store, userAgent: agent, connectHost: host, connectPort: port,
                     trustedCertificates: anchors
