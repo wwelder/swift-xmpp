@@ -95,6 +95,8 @@ public actor XMPPSession {
     }
 
     private var features: Stanza?
+    /// Stream features that arrived while nothing was waiting for them.
+    private var unclaimedFeatures: Stanza?
     private var isSecure = false
     private var management = StreamManagement()
 
@@ -104,6 +106,21 @@ public actor XMPPSession {
     private var jid: JID?
     private var credential: Credential?
     private var pin: String?
+    private var connectHost: String?
+    private var connectPort = 5222
+    private var trustedCertificates: [Data] = []
+    private var fastStore: FASTTokenStore?
+    private var userAgent: UserAgent?
+
+    /// Whether this session signs in over SASL2 when the server offers it.
+    /// Only for what needs it: a login token, or a caller that keeps FAST
+    /// tokens. Everyone else signs in exactly as before SASL2 support: RFC 6120
+    /// SASL, a stream restart, RFC 6120 binding, and no `from` on the stream.
+    private var usesSASL2 = false
+
+    /// The account's server, where IQs "to the server" go: the domain the
+    /// stream was opened to, which over SASL2 is the prepared one.
+    private(set) var serverDomain: String?
     private var reconnectAttempt = 0
     private var isReconnecting = false
     private var deliberatelyClosed = false
@@ -172,15 +189,81 @@ public actor XMPPSession {
 
     // MARK: negotiation
 
+    /// Connect, secure, authenticate and bind.
+    ///
+    /// - `credential`: what to sign in with. Nil means "sign in as this
+    ///   device": with the FAST token `fastStore` holds for `jid`.
+    /// - `connectHost`/`connectPort`: where the TCP connection goes when that
+    ///   is not the JID's domain on 5222 (SRV, a hosting provider, a test rig).
+    ///   The certificate is still checked against the JID's domain: that is
+    ///   the server's identity, wherever it is reached.
+    /// - `trustedCertificates`: DER certificates of extra CAs to trust, for a
+    ///   private CA. The host name is still checked; only the anchor changes.
+    /// - `fastStore` and `userAgent`: with both, the session signs in over
+    ///   SASL2 (XEP-0388) when the server offers it, asks for a FAST token
+    ///   (XEP-0484), keeps it in the store, and prefers it when reconnecting.
+    ///   `userAgent.id` must be stable across launches.
+    ///
+    /// Without a login token and without FAST, nothing changes from before
+    /// SASL2 support: RFC 6120 SASL, a stream restart, then RFC 6120 binding.
     public func connect(
-        jid: JID, credential: Credential, pinnedCertificateSHA256: String? = nil,
-        connectHost: String? = nil
+        jid: JID, credential: Credential?, pinnedCertificateSHA256: String? = nil,
+        connectHost: String? = nil, connectPort: Int = 5222,
+        trustedCertificates: [Data] = [],
+        fastStore: FASTTokenStore? = nil, userAgent: UserAgent? = nil
     ) async throws -> ServerCapabilities {
+        // Checked before anything is replaced, so a refused call leaves an
+        // open session as it was. The server spends a login token on first
+        // use; without a store and a stable user agent the device would keep
+        // nothing in its place.
+        let isLoginToken: Bool
+        if case .loginToken = credential { isLoginToken = true } else { isLoginToken = false }
+        if isLoginToken, fastStore == nil || userAgent == nil { throw LoginTokenError.needsFASTStore }
+
         self.jid = jid
         self.credential = credential
         pin = pinnedCertificateSHA256
+        self.connectHost = connectHost
+        self.connectPort = connectPort
+        self.trustedCertificates = trustedCertificates
+        self.fastStore = fastStore
+        self.userAgent = userAgent
+        usesSASL2 = isLoginToken || (fastStore != nil && userAgent != nil)
         deliberatelyClosed = false
-        transport.pinnedCertificateSHA256 = pinnedCertificateSHA256
+
+        let mechanisms = try await establish(jid: jid, purpose: .session)
+        supportsClientState = features?.firstDescendant(xmlns: Namespace.clientState) != nil
+        await enableStreamManagement()
+
+        return try await discoverCapabilities(domain: serverDomain ?? jid.domain, mechanisms: mechanisms)
+    }
+
+    /// Why a connection is being made, which decides how far it goes.
+    private enum Purpose {
+        /// A new session: authenticate and bind a resource.
+        case session
+        /// Authenticate only; the caller resumes the old session (XEP-0198).
+        case resume
+        /// Authenticate with the FAST token one last time, with
+        /// `invalidate='true'`, then hang up.
+        case invalidateFAST
+    }
+
+    /// TCP, STARTTLS and authentication, then for a new session a bound
+    /// resource. Returns the SASL mechanisms the server offered.
+    private func establish(jid given: JID, purpose: Purpose) async throws -> [String] {
+        // Over SASL2 the account is presented prepared (RFC 7622): lowercased,
+        // with no final dot. ejabberd 26.09 refuses a SASL2 name in another
+        // case even with the right password, and issues no FAST token to a
+        // stream that names its domain in another case. RFC 6120 SASL keeps
+        // the address as given, as before.
+        let jid = usesSASL2 ? (JID(given.bare) ?? given) : given
+        serverDomain = jid.domain
+        transport.close()
+        transport = StreamTransport()
+        transport.pinnedCertificateSHA256 = pin
+        transport.peerName = jid.domain
+        transport.trustedCertificates = trustedCertificates
         let bytes = startBytePipeline()
         // yield() is thread-safe and order-preserving; calling it directly on
         // the transport thread (no Task, no actor hop) is what keeps a stanza
@@ -189,31 +272,301 @@ public actor XMPPSession {
         transport.onError = { [weak self] error in
             Task { await self?.handleTransportFailure(error) }
         }
+        isSecure = false
 
         // The stream is always opened to the JID's domain (the XMPP realm), but
         // the TCP connection may go to a different host — SRV records, a
         // hosting provider, or a local test rig where the domain does not
         // resolve. `connectHost` is that override; without it, host == domain.
-        try await transport.connect(host: connectHost ?? jid.domain, port: 5222, directTLS: false)
-        try await openStream(to: jid.domain)
+        try await transport.connect(host: connectHost ?? jid.domain, port: connectPort, directTLS: false)
+        try await openStream(to: jid.domain, from: nil)
 
         // RFC 6120 §5: if the server offers STARTTLS, take it. We do not
         // continue in the clear when it does not — a password over a plaintext
         // stream is a password given away.
-        guard let tls = features?.firstDescendant(xmlns: Namespace.tls) else {
+        guard features?.firstDescendant(xmlns: Namespace.tls) != nil else {
             throw Failure.insecureServer
         }
-        _ = tls
-        try await negotiateTLS(domain: jid.domain)
+        // For SASL2, from here on the header names the account (RFC 6120
+        // §4.7.1); not before, because in the clear it would tell the path who
+        // is signing in. SASL2 and FAST are often offered only to a stream
+        // that names its account.
+        let from = usesSASL2 ? jid.bare : nil
+        try await negotiateTLS(domain: jid.domain, from: from)
 
+        if usesSASL2, let offer = SASL2.Offer(features: features) {
+            try await authenticateSASL2(jid: jid, offer: offer, purpose: purpose)
+            return offer.mechanisms
+        }
+
+        // RFC 6120 SASL: no FAST, a stream restart, then RFC 6120 binding.
+        guard purpose != .invalidateFAST else { throw Failure.unsupported("FAST sign-in tokens") }
         let mechanisms = offeredMechanisms()
-        try await authenticate(jid: jid, credential: credential, mechanisms: mechanisms)
-        try await openStream(to: jid.domain) // §6.4.6: restart after SASL success
-        try await bindResource()
-        supportsClientState = features?.firstDescendant(xmlns: Namespace.clientState) != nil
-        await enableStreamManagement()
+        guard let credential else { throw Failure.noSharedMechanism(offered: mechanisms) }
+        // A login token is spent by the server on first use. Without SASL2
+        // there is no FAST token to take its place, and the device would be
+        // signed in once and never again.
+        if case .loginToken = credential { throw Failure.unsupported("FAST sign-in tokens") }
+        // The name as given: RFC 6120 SASL accepts it, as on main, and a
+        // server may keep its SASL names case-sensitive.
+        try await authenticate(jid: given, credential: credential, mechanisms: mechanisms)
+        try await openStream(to: jid.domain, from: from) // §6.4.6: restart after SASL success
+        if purpose == .session { try await bindResource() }
+        return mechanisms
+    }
 
-        return try await discoverCapabilities(domain: jid.domain, mechanisms: mechanisms)
+    // MARK: SASL2 and FAST
+
+    /// Authenticate over SASL2 (XEP-0388).
+    ///
+    /// With a credential, that credential is used, and a FAST token is
+    /// requested alongside so the device need not present it again. Without
+    /// one - and on every reconnect - the device's FAST token is used. A login
+    /// token is dropped the moment it succeeds; it is never replayed.
+    private func authenticateSASL2(jid: JID, offer: SASL2.Offer, purpose: Purpose) async throws {
+        let agent = userAgent ?? UserAgent(id: UUID(), software: "SwiftXMPP")
+        // A FAST token is only worth having if it can be kept and the same
+        // user-agent id presented next time.
+        let keepsTokens = fastStore != nil && userAgent != nil
+        let fastMechanism = HT.supported.first(where: { offer.fastMechanisms.contains($0) })
+        let requestToken = keepsTokens ? fastMechanism : nil
+
+        let saved = keepsTokens ? fastStore?.loadFASTToken(for: jid.bare) : nil
+        let fastUsable = saved.map { offer.fastMechanisms.contains($0.mechanism) && HT.supported.contains($0.mechanism) } ?? false
+        if let saved, fastUsable, credential == nil || purpose != .session {
+            let success: SASL2.Success
+            do {
+                success = try await authenticateFAST(
+                    jid: jid, token: saved, agent: agent,
+                    use: purpose == .invalidateFAST ? .invalidate : .signIn
+                )
+            } catch Failure.authenticationRejected(let condition) {
+                // Deleted only when the server says the token itself is no
+                // good: revoked, expired, or issued to another installation.
+                // Any other condition (a temporary failure, a mechanism or
+                // policy problem) says nothing about the token, so it is kept
+                // for the next attempt.
+                if Self.rejectsTheToken.contains(condition) {
+                    fastStore?.deleteFASTToken(for: jid.bare)
+                }
+                throw Failure.authenticationRejected(condition)
+            }
+            try await finishSASL2(success, jid: jid, purpose: purpose, spentLoginToken: false)
+            return
+        }
+        guard purpose != .invalidateFAST else {
+            throw Failure.unsupported("FAST sign-in tokens")
+        }
+        guard let credential else { throw Failure.noSharedMechanism(offered: offer.mechanisms) }
+        // A login token is spent by the server on first use, so it is only
+        // sent to a server that can hand the device a FAST token in its place.
+        let isLoginToken: Bool
+        if case .loginToken = credential { isLoginToken = true } else { isLoginToken = false }
+        if isLoginToken, requestToken == nil {
+            throw Failure.unsupported("FAST sign-in tokens")
+        }
+        guard let mechanism = Mechanism.choose(for: credential, from: offer.mechanisms) else {
+            throw Failure.noSharedMechanism(offered: offer.mechanisms)
+        }
+        guard !mechanism.carriesSecretVerbatim || isSecure else { throw Failure.insecureServer }
+
+        let success: SASL2.Success
+        if let variant = mechanism.scramVariant {
+            guard case let .password(password) = credential else {
+                throw Failure.noSharedMechanism(offered: offer.mechanisms)
+            }
+            var scram = SCRAM(variant: variant, username: jid.local, password: password)
+            transport.send(SASL2.authenticate(
+                mechanism: mechanism.rawValue, initialResponse: Data(scram.clientFirstMessage().utf8),
+                userAgent: agent, requestFASTToken: requestToken
+            ).xml)
+            let challenge = try await waitForSASL2()
+            guard challenge.name == "challenge",
+                  let data = SASL2.decode(challenge.text),
+                  let text = String(data: data, encoding: .utf8) else {
+                throw Failure.authenticationRejected(SASL2.failureCondition(challenge))
+            }
+            transport.send(SASL2.response(Data(try scram.handle(challenge: text).utf8)).xml)
+            let outcome = try await waitForSASL2()
+            guard outcome.name == "success" else {
+                throw Failure.authenticationRejected(SASL2.failureCondition(outcome))
+            }
+            success = SASL2.Success(outcome, fastMechanism: requestToken)
+            // SCRAM is mutual and SASL2 carries the server's proof in
+            // <additional-data/>. A server that cannot produce it did not
+            // know the password.
+            guard let proof = success.additionalData.flatMap({ String(data: $0, encoding: .utf8) }),
+                  !proof.isEmpty else {
+                throw Failure.unexpected("the server did not prove it knows the password")
+            }
+            try scram.handle(finalMessage: proof)
+        } else {
+            guard let initial = Mechanism.initialResponse(mechanism, credential: credential, jid: jid) else {
+                throw Failure.noSharedMechanism(offered: offer.mechanisms)
+            }
+            transport.send(SASL2.authenticate(
+                mechanism: mechanism.rawValue, initialResponse: initial,
+                userAgent: agent, requestFASTToken: requestToken
+            ).xml)
+            let outcome = try await waitForSASL2()
+            guard outcome.name == "success" else {
+                throw Failure.authenticationRejected(SASL2.failureCondition(outcome))
+            }
+            success = SASL2.Success(outcome, fastMechanism: requestToken)
+        }
+        if !credential.isReusable { self.credential = nil }
+        try await finishSASL2(success, jid: jid, purpose: purpose, spentLoginToken: isLoginToken)
+    }
+
+    /// SASL conditions that mean a FAST token will never work again.
+    static let rejectsTheToken: Set<String> = ["not-authorized", "credentials-expired"]
+
+    /// One FAST exchange (XEP-0484 with HT-SHA-256-NONE). The server must
+    /// prove it holds the token too, or it is not the server that issued it.
+    private func authenticateFAST(
+        jid: JID, token: FASTToken, agent: UserAgent, use: SASL2.FASTUse
+    ) async throws -> SASL2.Success {
+        transport.send(SASL2.authenticate(
+            mechanism: token.mechanism,
+            initialResponse: HT.initialResponse(username: jid.local, token: token.token),
+            userAgent: agent, requestFASTToken: nil, fast: use
+        ).xml)
+        let outcome = try await waitForSASL2()
+        guard outcome.name == "success" else {
+            throw Failure.authenticationRejected(SASL2.failureCondition(outcome))
+        }
+        let success = SASL2.Success(outcome, fastMechanism: token.mechanism)
+        guard success.additionalData == HT.expectedServerData(token: token.token) else {
+            throw Failure.unexpected("the server did not prove it holds this device's sign-in token")
+        }
+        return success
+    }
+
+    /// Keep what the server handed over, read the features of the signed-in
+    /// stream, and for a new session bind a resource.
+    private func finishSASL2(
+        _ success: SASL2.Success, jid: JID, purpose: Purpose, spentLoginToken: Bool
+    ) async throws {
+        if purpose == .invalidateFAST {
+            fastStore?.deleteFASTToken(for: jid.bare)
+            return
+        }
+        // A server may rotate the token on any sign-in (XEP-0484 §5). The
+        // token must carry an expiry (XEP-0484 requires one) that is still
+        // ahead; any other token could not sign this device in again, and is
+        // not kept.
+        if let token = success.fastToken, let expiry = token.expiry, expiry > Date() {
+            fastStore?.saveFASTToken(token, for: jid.bare)
+        } else if spentLoginToken {
+            // The link is used up and nothing usable replaced it: reported,
+            // not passed off as a sign-in the device could repeat.
+            disconnect()
+            throw Failure.unexpected("the server issued no usable sign-in token for this device")
+        }
+        // SASL2 has no stream restart: the server follows <success/> with the
+        // features of the signed-in stream (XEP-0388 §2.6.1). Stream
+        // management and client state are negotiated from these, not from the
+        // list offered before authentication.
+        features = try await nextStreamFeatures()
+        if purpose == .session {
+            // RFC 6120 binding on the same stream. Not Bind 2: see SASL2.
+            guard features?.firstDescendant(xmlns: Namespace.bind) != nil else {
+                disconnect()
+                throw Failure.unsupported("resource binding without Bind 2")
+            }
+            try await bindResource()
+        }
+    }
+
+    private func waitForSASL2() async throws -> Stanza {
+        let element = try await waitForElement { $0.xmlns == SASL2.namespace }
+        // <continue/> asks for a second factor or a password change (XEP-0388
+        // tasks). Not supported here, and reported rather than hung on.
+        guard element.name != "continue" else {
+            throw Failure.unsupported("the extra sign-in step this server asks for")
+        }
+        return element
+    }
+
+    /// Sign this device out for good: forget its FAST token on the server
+    /// (XEP-0484 `invalidate='true'`) and in the store.
+    ///
+    /// The token leaves the store before the server is contacted, so signing
+    /// out never leaves a usable credential on the device, however slow or
+    /// unreachable the server is, and even if the app quits while waiting. The
+    /// server is told with a copy held only in memory; a token it never hears
+    /// about expires on its own.
+    public static func invalidateFASTToken(
+        for jid: JID, store: FASTTokenStore, userAgent: UserAgent,
+        connectHost: String? = nil, connectPort: Int = 5222,
+        trustedCertificates: [Data] = [], pinnedCertificateSHA256: String? = nil
+    ) async throws {
+        // A setting that cannot work is reported before the token leaves the
+        // store, so a corrected retry can still tell the server.
+        guard (1...65535).contains(connectPort) else {
+            throw StreamTransport.Failure.cannotConnect(host: connectHost ?? jid.domain, port: connectPort)
+        }
+        guard let token = store.loadFASTToken(for: jid.bare) else { return }
+        store.deleteFASTToken(for: jid.bare)
+        try await invalidateFASTToken(
+            token, for: jid, userAgent: userAgent, connectHost: connectHost,
+            connectPort: connectPort, trustedCertificates: trustedCertificates,
+            pinnedCertificateSHA256: pinnedCertificateSHA256
+        )
+    }
+
+    /// Tell the server to forget a FAST token the caller has already taken
+    /// out of its store. For an app that must forget the account on the
+    /// device at once and may let the server part finish in the background,
+    /// such as when another account is signing in on the same device.
+    public static func invalidateFASTToken(
+        _ token: FASTToken, for jid: JID, userAgent: UserAgent,
+        connectHost: String? = nil, connectPort: Int = 5222,
+        trustedCertificates: [Data] = [], pinnedCertificateSHA256: String? = nil
+    ) async throws {
+        let session = XMPPSession()
+        try await session.runInvalidation(
+            jid: jid, store: MemoryFASTStore(token, for: jid.bare), userAgent: userAgent,
+            connectHost: connectHost, connectPort: connectPort,
+            trustedCertificates: trustedCertificates, pin: pinnedCertificateSHA256
+        )
+    }
+
+    private func runInvalidation(
+        jid: JID, store: FASTTokenStore, userAgent: UserAgent, connectHost: String?,
+        connectPort: Int, trustedCertificates: [Data], pin: String?
+    ) async throws {
+        self.jid = jid
+        credential = nil
+        self.pin = pin
+        self.connectHost = connectHost
+        self.connectPort = connectPort
+        self.trustedCertificates = trustedCertificates
+        fastStore = store
+        self.userAgent = userAgent
+        usesSASL2 = true
+        // Nothing to recover if this connection drops.
+        deliberatelyClosed = true
+        do {
+            _ = try await establish(jid: jid, purpose: .invalidateFAST)
+        } catch {
+            transport.close()
+            throw error
+        }
+        transport.send("</stream:stream>")
+        transport.close()
+    }
+
+    /// Close the session and invalidate this device's FAST token. What a
+    /// "Sign out" button calls.
+    public func signOut() async throws {
+        disconnect()
+        guard let jid, let fastStore, let userAgent else { return }
+        try await Self.invalidateFASTToken(
+            for: jid, store: fastStore, userAgent: userAgent, connectHost: connectHost,
+            connectPort: connectPort, trustedCertificates: trustedCertificates,
+            pinnedCertificateSHA256: pin
+        )
     }
 
     public func disconnect() {
@@ -222,18 +575,30 @@ public actor XMPPSession {
         transport.close()
     }
 
-    private func openStream(to domain: String) async throws {
+    private func openStream(to domain: String, from: String?) async throws {
         parser.reset()
         features = nil
+        unclaimedFeatures = nil
+        let fromAttribute = from.map { " from='\(Stanza.escape($0, inAttribute: true))'" } ?? ""
         transport.send(
-            "<?xml version='1.0'?><stream:stream to='\(domain)' "
+            "<?xml version='1.0'?><stream:stream to='\(Stanza.escape(domain, inAttribute: true))'\(fromAttribute) "
                 + "xmlns='\(Namespace.client)' xmlns:stream='\(Namespace.stream)' version='1.0'>"
         )
         let features = try await waitForElement { $0.name.hasSuffix("features") }
         self.features = features
     }
 
-    private func negotiateTLS(domain: String) async throws {
+    /// The next `<stream:features/>` on this stream, whether it has arrived
+    /// already or not.
+    private func nextStreamFeatures() async throws -> Stanza {
+        if let features = unclaimedFeatures {
+            unclaimedFeatures = nil
+            return features
+        }
+        return try await waitForElement { $0.name.hasSuffix("features") }
+    }
+
+    private func negotiateTLS(domain: String, from: String?) async throws {
         transport.send("<starttls xmlns='\(Namespace.tls)'/>")
         let response = try await waitForElement { $0.xmlns == Namespace.tls }
         guard response.name == "proceed" else {
@@ -241,7 +606,7 @@ public actor XMPPSession {
         }
         transport.startTLS()
         isSecure = true
-        try await openStream(to: domain) // §5.4.3.3: the stream restarts
+        try await openStream(to: domain, from: from) // §5.4.3.3: the stream restarts
     }
 
     private func offeredMechanisms() -> [String] {
@@ -263,7 +628,7 @@ public actor XMPPSession {
         }
 
         guard let variant = mechanism.scramVariant else {
-            return try await authenticateWithBearerToken(
+            return try await authenticateVerbatim(
                 jid: jid, credential: credential, mechanism: mechanism
             )
         }
@@ -302,26 +667,20 @@ public actor XMPPSession {
         }
     }
 
-    /// The bearer-token path. `X-OAUTH2` carries the same bytes as PLAIN, and
-    /// `OAUTHBEARER` (RFC 7628) wraps them in a GS2 header; both hand the token
-    /// to the server, which is why the encrypted-stream check above is not
-    /// optional. What mints the token is deliberately outside this library.
-    private func authenticateWithBearerToken(
+    /// The mechanisms that hand the secret to the server as it is: PLAIN for
+    /// a password or a login token, `X-OAUTH2` and `OAUTHBEARER` (RFC 7628)
+    /// for a bearer token. All of them give the secret away to whoever is on
+    /// the other end, which is why the encrypted-stream check above is not
+    /// optional. What mints a token is deliberately outside this library.
+    private func authenticateVerbatim(
         jid: JID, credential: Credential, mechanism: Mechanism
     ) async throws {
-        guard case let .token(token) = credential else {
+        guard let payload = Mechanism.initialResponse(mechanism, credential: credential, jid: jid) else {
             throw Failure.noSharedMechanism(offered: [mechanism.rawValue])
-        }
-        let payload: String
-        switch mechanism {
-        case .oauthBearer:
-            payload = "n,a=\(jid.local)@\(jid.domain),\u{01}auth=Bearer \(token)\u{01}\u{01}"
-        default:
-            payload = "\u{00}\(jid.local)\u{00}\(token)"
         }
         transport.send(
             "<auth xmlns='\(Namespace.sasl)' mechanism='\(mechanism.rawValue)'>"
-                + Data(payload.utf8).base64EncodedString() + "</auth>"
+                + payload.base64EncodedString() + "</auth>"
         )
         let outcome = try await waitForElement { $0.xmlns == Namespace.sasl }
         guard outcome.name == "success" else {
@@ -352,10 +711,9 @@ public actor XMPPSession {
     private func enableStreamManagement() async {
         guard features?.firstDescendant(xmlns: Namespace.streamManagement) != nil else { return }
         transport.send(management.enableRequest)
-        guard let reply = try? await waitForElement({
-            $0.xmlns == Namespace.streamManagement
-        }), reply.name == "enabled" else { return }
-        management.handleEnabled(reply)
+        // <enabled/> is applied the moment it arrives (see deliver); this
+        // only waits for the answer, whichever it is.
+        _ = try? await waitForElement { $0.xmlns == Namespace.streamManagement }
     }
 
     /// Tell the server whether anyone is looking.
@@ -620,7 +978,8 @@ public actor XMPPSession {
         let serialised = stanza.xml
         transport.send(serialised)
         if management.isEnabled, StreamManagement.isCountable(stanza) {
-            management.countSent(serialised)
+            let awaitsReply = stanza.name == "iq" && (stanza.type == "get" || stanza.type == "set")
+            management.countSent(serialised, request: awaitsReply ? stanza.id : nil)
         }
     }
 
@@ -634,7 +993,10 @@ public actor XMPPSession {
         let id = UUID().uuidString
         var attrs = ["type": type, "id": id]
         if let jid { attrs["to"] = jid }
-        transport.send(Stanza("iq", attrs, children: [child]).xml)
+        // Counted like every other stanza: an IQ the server has handled moves
+        // its acknowledgement count too, and an uncounted one would make a
+        // resumed session drop a stanza that never arrived.
+        sendCounted(Stanza("iq", attrs, children: [child]))
         return try await waitForIQ(id: id)
     }
 
@@ -658,7 +1020,7 @@ public actor XMPPSession {
         failAllWaiters(with: error)
 
         guard !deliberatelyClosed, !isReconnecting else { return }
-        guard management.resumeToken != nil, let jid, let credential else {
+        guard management.resumeToken != nil, let jid, canAuthenticateAgain(jid) else {
             emit(.disconnected(reason: error.localizedDescription))
             return
         }
@@ -677,7 +1039,7 @@ public actor XMPPSession {
             if deliberatelyClosed { return }
 
             do {
-                try await resumeSession(jid: jid, credential: credential)
+                try await resumeSession(jid: jid)
                 reconnectAttempt = 0
                 emit(.resumed)
                 return
@@ -689,33 +1051,27 @@ public actor XMPPSession {
         emit(.disconnected(reason: "Could not reconnect."))
     }
 
+    /// Whether a dropped session can sign in again without asking the user: a
+    /// FAST token for this device, or a credential that may be presented more
+    /// than once. A spent login token is neither.
+    private func canAuthenticateAgain(_ jid: JID) -> Bool {
+        if userAgent != nil, fastStore?.loadFASTToken(for: jid.bare) != nil { return true }
+        return credential?.isReusable ?? false
+    }
+
     /// Reconnect and pick the old session back up.
     ///
     /// The order is the XEP's: TLS and SASL happen again exactly as they did
     /// the first time — resumption replaces resource binding, not
     /// authentication. Getting this wrong produces a client that appears to
     /// resume and is in fact unauthenticated.
-    private func resumeSession(jid: JID, credential: Credential) async throws {
-        transport.close()
-        transport = StreamTransport()
-        transport.pinnedCertificateSHA256 = pin
-        let bytes = startBytePipeline()
-        transport.onBytes = { data in bytes.yield(data) }
-        transport.onError = { [weak self] error in
-            Task { await self?.handleTransportFailure(error) }
+    private func resumeSession(jid: JID) async throws {
+        _ = try await establish(jid: jid, purpose: .resume)
+        // What the signed-in stream offers now, not what the first one did.
+        guard features?.firstDescendant(xmlns: Namespace.streamManagement) != nil else {
+            throw Failure.unsupported("stream resumption")
         }
-        isSecure = false
-
-        try await transport.connect(host: jid.domain, port: 5222, directTLS: false)
-        try await openStream(to: jid.domain)
-        guard features?.firstDescendant(xmlns: Namespace.tls) != nil else {
-            throw Failure.insecureServer
-        }
-        try await negotiateTLS(domain: jid.domain)
-        try await authenticate(
-            jid: jid, credential: credential, mechanisms: offeredMechanisms()
-        )
-        try await openStream(to: jid.domain)
+        supportsClientState = features?.firstDescendant(xmlns: Namespace.clientState) != nil
 
         guard let request = management.resumeRequest() else {
             throw Failure.unexpected("no resumable session")
@@ -731,11 +1087,9 @@ public actor XMPPSession {
             throw Failure.unexpected("the session could not be resumed")
         }
 
-        // Anything the server never saw goes out again. This is the payoff:
-        // messages sent into a dying connection are not silently lost.
-        for stanza in management.handleResumed(reply) {
-            transport.send(stanza)
-        }
+        // Anything the server never saw has gone out again already, as
+        // <resumed/> arrived (see deliver). This is the payoff: messages sent
+        // into a dying connection are not silently lost.
         // Re-assert client state. A resumed session may or may not have kept
         // it, and a client that assumes "active" wakes for everything while a
         // client that assumes "inactive" goes quiet in the foreground.
@@ -763,20 +1117,37 @@ public actor XMPPSession {
     }
 
     private func deliver(_ element: Stanza) {
-        // Only the two elements that are pure bookkeeping are handled here and
-        // dropped. Everything else in this namespace - `enabled`, `resumed`,
-        // `failed` - is part of a negotiation something is waiting for, and
-        // swallowing it deadlocks the session.
-        if element.xmlns == Namespace.streamManagement,
-           element.name == "r" || element.name == "a" {
-            if element.name == "r" {
+        // The two elements that are pure bookkeeping are handled here and
+        // dropped. `enabled` and `resumed` are applied here and then passed
+        // on, and `failed` is passed on as it is: each is part of a
+        // negotiation something is waiting for, and swallowing it deadlocks
+        // the session.
+        if element.xmlns == Namespace.streamManagement {
+            switch element.name {
+            case "r":
                 // The server wants to know where we are. Answering promptly is
                 // what keeps its own queue from growing.
                 transport.send(management.ackResponse)
-            } else {
+                return
+            case "a":
                 management.acknowledge(through: UInt32(element["h"] ?? "") ?? 0)
+                return
+            case "enabled":
+                // Applied here, in the order the elements arrived, and not
+                // when the waiting negotiation next runs: a stanza in the same
+                // read as <enabled/> must be counted, and so must a reply the
+                // client sends to it.
+                management.handleEnabled(element)
+            case "resumed":
+                // Likewise, and the replay goes out here too: the server's
+                // resent stanzas often share the read, and a reply to one of
+                // them must follow the replay rather than overtake it.
+                for stanza in management.handleResumed(element) {
+                    transport.send(stanza)
+                }
+            default:
+                break
             }
-            return
         }
         // Counted before it is acted on: `h` means "received and handled", and
         // a stanza that throws on the way to a handler was still received.
@@ -797,6 +1168,14 @@ public actor XMPPSession {
             let continuation = elementContinuations.remove(at: index)
             elementWaiters.remove(at: index)
             continuation.resume(returning: element)
+            return
+        }
+        // Stream features can arrive in the same read as the element before
+        // them, before anything waits for them: after SASL2 <success/>, the
+        // success and the new features are often one TLS record. Kept until
+        // asked for, rather than dropped as unrouted.
+        if element.name.hasSuffix("features") {
+            unclaimedFeatures = element
             return
         }
         route(element)
@@ -851,7 +1230,7 @@ public actor XMPPSession {
                let contact = Contact(item) {
                 emit(.rosterChanged(contact))
                 if let id = element.id {
-                    transport.send(Stanza("iq", ["type": "result", "id": id]).xml)
+                    sendCounted(Stanza("iq", ["type": "result", "id": id]))
                 }
             }
         default:
@@ -876,6 +1255,9 @@ public actor XMPPSession {
 
     private func failAllWaiters(with error: Error) {
         let waiting = elementContinuations + Array(iqContinuations.values)
+        // These callers hear that their requests failed, so a resumed stream
+        // must not send the requests again.
+        management.withdraw(requests: Set(iqContinuations.keys))
         elementContinuations = []
         elementWaiters = []
         iqContinuations = [:]
@@ -884,9 +1266,20 @@ public actor XMPPSession {
 }
 
 /// A bare JID. Resource is assigned by the server during binding.
-public struct JID {
+public struct JID: Hashable, Sendable, CustomStringConvertible {
     public let local: String
     public let domain: String
+
+    /// The account, as one canonical string: both parts lowercased, as
+    /// RFC 7622 compares them (case-mapped localpart, case-insensitive
+    /// domain), and a final dot dropped from the domain (RFC 7622 §3.2).
+    /// FAST tokens are kept under this key, so `Juliet@Capulet.lit` and
+    /// `juliet@capulet.lit.` find the same token.
+    public var bare: String {
+        let host = domain.hasSuffix(".") ? String(domain.dropLast()) : domain
+        return "\(local.lowercased())@\(host.lowercased())"
+    }
+    public var description: String { bare }
 
     public init?(_ raw: String) {
         let parts = raw.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)

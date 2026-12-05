@@ -52,6 +52,23 @@ final class StreamTransport: NSObject, StreamDelegate {
     /// name what it is trusting.
     var pinnedCertificateSHA256: String?
 
+    /// The name the server's certificate must carry: the JID's domain
+    /// (RFC 6120 §13.7.2.1, RFC 9525). Not the host the socket went to, which
+    /// may be an SRV target, a hosting provider or an address; left to
+    /// itself CFStream would check that instead, and a certificate for the
+    /// wrong service would pass.
+    var peerName: String?
+
+    /// DER certificates of CAs to trust in addition to the system's, for a
+    /// server under a private CA. Unlike a pin, the certificate must still
+    /// name `peerName` and be valid; only the anchor is added.
+    var trustedCertificates: [Data] = []
+
+    /// Whether the peer is checked by `evaluate` rather than by CFStream.
+    private var verifiesPeerItself: Bool {
+        pinnedCertificateSHA256 != nil || !trustedCertificates.isEmpty
+    }
+
     private var input: InputStream?
     private var output: OutputStream?
     private var pending = Data()
@@ -65,6 +82,9 @@ final class StreamTransport: NSObject, StreamDelegate {
     private var continuation: CheckedContinuation<Void, Error>?
 
     func connect(host: String, port: Int, directTLS: Bool) async throws {
+        // A port comes from the caller's settings; outside this range
+        // `UInt32(port)` below would trap instead of failing.
+        guard (1...65535).contains(port) else { throw Failure.cannotConnect(host: host, port: port) }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             let thread = Thread { [weak self] in
@@ -110,9 +130,13 @@ final class StreamTransport: NSObject, StreamDelegate {
         var settings: [String: Any] = [
             kCFStreamSSLLevel as String: kCFStreamSocketSecurityLevelNegotiatedSSL,
         ]
-        if pinnedCertificateSHA256 != nil {
-            // Take validation into our own hands so the pin can be checked; the
-            // system chain check is then performed by `evaluate` below.
+        if let peerName {
+            settings[kCFStreamSSLPeerName as String] = peerName
+        }
+        if verifiesPeerItself {
+            // Take validation into our own hands so the pin or the extra
+            // anchors can be applied; the full check is then `verifyPeer`
+            // below, and nothing is written until it has passed.
             settings[kCFStreamSSLValidatesCertificateChain as String] = false
         }
         input?.setProperty(settings, forKey: .init(rawValue: kCFStreamPropertySSLSettings as String))
@@ -136,6 +160,19 @@ final class StreamTransport: NSObject, StreamDelegate {
 
     private func flush() {
         guard let output, output.hasSpaceAvailable, !pending.isEmpty else { return }
+        // With our own validation the handshake completes before the peer is
+        // checked. Hold everything back until it has been: the first thing
+        // written after STARTTLS names the account, and what follows is the
+        // credential.
+        if tlsEnabled, verifiesPeerItself, !verifiedPeer {
+            switch checkPeer(on: output) {
+            case .notYet: return
+            case .trusted: break
+            case .rejected:
+                failTLS()
+                return
+            }
+        }
         let written = pending.withUnsafeBytes { buffer -> Int in
             guard let base = buffer.bindMemory(to: UInt8.self).baseAddress else { return 0 }
             return output.write(base, maxLength: pending.count)
@@ -145,30 +182,49 @@ final class StreamTransport: NSObject, StreamDelegate {
 
     private var verifiedPeer = false
 
-    /// With a pin set we disabled the automatic chain check, so the peer must be
-    /// checked explicitly: system-trusted, or exactly the pinned certificate.
-    private func verifyPeer(on stream: Stream) -> Bool {
-        guard let pin = pinnedCertificateSHA256 else {
+    private enum PeerCheck { case notYet, trusted, rejected }
+
+    /// With our own validation on, check the peer explicitly: a chain to a
+    /// system or added anchor that names `peerName`, or exactly the pinned
+    /// certificate. A pin names one certificate outright, so it stands in for
+    /// the whole check, as it always has.
+    private func checkPeer(on stream: Stream) -> PeerCheck {
+        guard verifiesPeerItself else {
             verifiedPeer = true
-            return true
+            return .trusted
         }
         guard let trust = stream.property(
             forKey: .init(rawValue: kCFStreamPropertySSLPeerTrust as String)
         ) else {
-            return false
+            // The handshake has not finished yet.
+            return .notYet
         }
         // swiftlint:disable:next force_cast
         let secTrust = trust as! SecTrust
+        SecTrustSetPolicies(secTrust, SecPolicyCreateSSL(true, peerName as CFString?))
+        if !trustedCertificates.isEmpty {
+            let anchors = trustedCertificates.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
+            SecTrustSetAnchorCertificates(secTrust, anchors as CFArray)
+            // Added to the system's anchors, not instead of them.
+            SecTrustSetAnchorCertificatesOnly(secTrust, false)
+        }
         if SecTrustEvaluateWithError(secTrust, nil) {
             verifiedPeer = true
-            return true
+            return .trusted
         }
-        guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate],
-              let leaf = chain.first else { return false }
+        guard let pin = pinnedCertificateSHA256,
+              let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate],
+              let leaf = chain.first else { return .rejected }
         let der = SecCertificateCopyData(leaf) as Data
         let digest = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
         verifiedPeer = digest == pin
-        return verifiedPeer
+        return verifiedPeer ? .trusted : .rejected
+    }
+
+    private func failTLS() {
+        finish(.failure(Failure.tlsFailed))
+        onError?(Failure.tlsFailed)
+        close()
     }
 
     private func finish(_ result: Result<Void, Error>) {
@@ -187,11 +243,17 @@ final class StreamTransport: NSObject, StreamDelegate {
             guard let input, stream === input else { return }
             // Only meaningful once TLS is on: before STARTTLS there is no peer
             // to verify, and the stream features arrive in the clear by design.
-            if tlsEnabled, !verifiedPeer, !verifyPeer(on: stream) {
-                finish(.failure(Failure.tlsFailed))
-                onError?(Failure.tlsFailed)
-                close()
-                return
+            if tlsEnabled, !verifiedPeer {
+                switch checkPeer(on: stream) {
+                case .trusted: break
+                case .rejected:
+                    failTLS()
+                    return
+                case .notYet:
+                    // Bytes before a finished handshake cannot be read as
+                    // application data anyway; CFStream reports again.
+                    return
+                }
             }
             var chunk = [UInt8](repeating: 0, count: 4096)
             let read = input.read(&chunk, maxLength: chunk.count)
