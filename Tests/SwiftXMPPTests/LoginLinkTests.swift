@@ -37,6 +37,8 @@ final class LoginLinkParsingTests: XCTestCase {
         let link = try LoginLink(parsing: "  XMPP:j%C3%BCliet@Capulet.LIT?login;token=abc\n")
         XCTAssertEqual(link.jid.local, "jüliet")
         XCTAssertEqual(link.jid.domain, "capulet.lit")
+        // The localpart is the name sent to the server: case-mapped too.
+        XCTAssertEqual(try LoginLink(parsing: "xmpp:J%C3%9Cliet@capulet.lit?login;token=abc").jid.local, "jüliet")
     }
 
     /// FAST tokens are kept under `bare`, so it must not depend on case.

@@ -115,13 +115,16 @@ public struct LoginLink: Equatable, Sendable {
         // A bare JID: a resource in the path is dropped, an absent localpart is
         // not an account. Each part is checked after decoding: an encoded `@`
         // or `/` would otherwise move the split and name another server.
+        // Both parts are case-mapped (RFC 7622): the localpart goes to the
+        // server as the name to sign in with, and ejabberd refuses "Juliet"
+        // with a login token minted for "juliet".
         let bare = path.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
         guard let at = bare.firstIndex(of: "@"),
               let local = String(bare[..<at]).removingPercentEncoding, !local.isEmpty,
               local.rangeOfCharacter(from: Self.notInLocalpart) == nil,
               let domain = String(bare[bare.index(after: at)...]).removingPercentEncoding, !domain.isEmpty,
               domain.rangeOfCharacter(from: Self.notInDomainpart) == nil,
-              let jid = JID("\(local)@\(Self.withoutFinalDot(domain).lowercased())") else {
+              let jid = JID("\(local.lowercased())@\(Self.withoutFinalDot(domain).lowercased())") else {
             throw ParseError.noAccount
         }
 
