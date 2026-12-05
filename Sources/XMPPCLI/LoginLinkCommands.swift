@@ -87,11 +87,11 @@ enum LoginLinkCommands {
         return [data]
     }
 
-    /// A JID argument with its domain lowercased, as links give it: tokens
-    /// are kept by bare JID, and `Example.org` must find the token saved for
-    /// `example.org`.
+    /// A bare JID argument. A full JID (with a resource, as `SIGNED_IN`
+    /// prints) is refused rather than read as a domain containing "/".
     private static func account(_ raw: String) -> JID? {
-        JID(raw).flatMap { JID("\($0.local)@\($0.domain.lowercased())") }
+        guard !raw.contains("/"), !raw.contains(where: \.isWhitespace) else { return nil }
+        return JID(raw)
     }
 
     static func run(_ arguments: [String]) async -> Int32 {

@@ -93,7 +93,7 @@ final class AppModel {
         // Recorded before connecting: a FAST token can be saved before a
         // later step fails, and Sign out must then still find it.
         remember(link.jid.bare)
-        if pending?.jid == link.jid {
+        if pending?.jid.bare == link.jid.bare {
             // The same account again: the server hears that the old token is
             // gone before this installation asks it for a new one.
             await tellServer(pending)
