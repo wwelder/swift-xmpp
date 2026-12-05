@@ -954,7 +954,10 @@ public actor XMPPSession {
         let id = UUID().uuidString
         var attrs = ["type": type, "id": id]
         if let jid { attrs["to"] = jid }
-        transport.send(Stanza("iq", attrs, children: [child]).xml)
+        // Counted like every other stanza: an IQ the server has handled moves
+        // its acknowledgement count too, and an uncounted one would make a
+        // resumed session drop a stanza that never arrived.
+        sendCounted(Stanza("iq", attrs, children: [child]))
         return try await waitForIQ(id: id)
     }
 
@@ -1168,7 +1171,7 @@ public actor XMPPSession {
                let contact = Contact(item) {
                 emit(.rosterChanged(contact))
                 if let id = element.id {
-                    transport.send(Stanza("iq", ["type": "result", "id": id]).xml)
+                    sendCounted(Stanza("iq", ["type": "result", "id": id]))
                 }
             }
         default:
