@@ -193,6 +193,9 @@ struct LinkView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Button("Copy link") {
+                                // The screen redraws once a second; a tap in
+                                // the last moment must not copy a dead code.
+                                guard Date() < deadline else { return }
                                 // Local only, and gone from the clipboard when the token is.
                                 UIPasteboard.general.setItems(
                                     [[UTType.plainText.identifier: link]],

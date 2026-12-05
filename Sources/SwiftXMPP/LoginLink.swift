@@ -187,7 +187,16 @@ extension XMPPSession {
               let link = result.value("uri") else {
             throw Failure.unsupported("login links")
         }
-        let expires = result.value("expire").flatMap { ISO8601DateFormatter().date(from: $0) }
+        let expires = result.value("expire").flatMap(Self.parseDateTime)
         return (link, expires)
+    }
+
+    /// An XEP-0082 DateTime, with or without fractional seconds.
+    static func parseDateTime(_ text: String) -> Date? {
+        let plain = ISO8601DateFormatter()
+        if let date = plain.date(from: text) { return date }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: text)
     }
 }
