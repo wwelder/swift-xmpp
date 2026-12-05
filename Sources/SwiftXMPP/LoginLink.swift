@@ -180,14 +180,18 @@ extension XMPPSession {
     ///
     /// Show it only to the signed-in user, with its expiry, and replace it
     /// before it lapses; never log it. It is a credential for its lifetime.
-    public func createLoginLink() async throws -> (link: String, expires: Date?) {
+    public func createLoginLink() async throws -> (link: String, expires: Date) {
         let result = try await executeCommand(node: LoginLink.createCommandNode)
         guard result.status == "completed",
               result.value("FORM_TYPE") == LoginLink.namespace,
               let link = result.value("uri") else {
             throw Failure.unsupported("login links")
         }
-        let expires = result.value("expire").flatMap(Self.parseDateTime)
+        // The specification requires the expiry, and a code must not be shown
+        // past it; without one there is no safe way to show the code.
+        guard let expires = result.value("expire").flatMap(Self.parseDateTime) else {
+            throw Failure.unexpected("the server gave the code no expiry")
+        }
         return (link, expires)
     }
 

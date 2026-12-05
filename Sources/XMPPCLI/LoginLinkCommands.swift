@@ -158,7 +158,7 @@ enum LoginLinkCommands {
                     ? env("XMPP_PASSWORD").map(Credential.password) : nil
                 let session = try await connect(jid, credential)
                 let (link, expires) = try await session.createLoginLink()
-                say("LINK_EXPIRES \(expires.map { ISO8601DateFormatter().string(from: $0) } ?? "?")")
+                say("LINK_EXPIRES \(ISO8601DateFormatter().string(from: expires))")
                 print(link) // stdout, for the script that shows or uses it
                 await session.disconnect()
 
