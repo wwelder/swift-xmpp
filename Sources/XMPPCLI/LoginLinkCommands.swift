@@ -34,9 +34,13 @@ final class FileFASTStore: FASTTokenStore {
     private let url: URL
     private var state: State
 
-    init(path: String) {
+    /// Nil when a file is already at `path` and is not a state file this
+    /// tool can read: it is left alone rather than replaced.
+    init?(path: String) {
         url = URL(fileURLWithPath: path)
-        if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(State.self, from: data) {
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard let data = try? Data(contentsOf: url),
+                  let saved = try? JSONDecoder().decode(State.self, from: data) else { return nil }
             state = saved
         } else {
             state = State(userAgentID: UUID(), tokens: [:])
@@ -95,7 +99,11 @@ enum LoginLinkCommands {
     }
 
     static func run(_ arguments: [String]) async -> Int32 {
-        let store = FileFASTStore(path: env("XMPP_STATE") ?? "xmpp-cli-state.json")
+        let statePath = env("XMPP_STATE") ?? "xmpp-cli-state.json"
+        guard let store = FileFASTStore(path: statePath) else {
+            say("ERROR \(statePath) exists but is not an xmpp-cli state file; it was left untouched")
+            return 2
+        }
         let agent = UserAgent(id: store.userAgentID, software: "xmpp-cli", device: ProcessInfo.processInfo.hostName)
         let host = env("XMPP_CONNECT_HOST")
         let port: Int
