@@ -87,8 +87,14 @@ enum HT {
     static let supported = [sha256None]
 
     /// `authcid NUL HMAC-SHA-256(token, "Initiator")`.
+    ///
+    /// The authcid is the localpart case-mapped, as in `JID.bare`, the key
+    /// the token is kept under. A server looks the token up under the name it
+    /// is sent (ejabberd does not case-map it), so "Juliet" would be refused
+    /// with `not-authorized` for a token issued to "juliet", and that
+    /// refusal costs the device its token.
     static func initialResponse(username: String, token: String) -> Data {
-        var data = Data(username.utf8)
+        var data = Data(username.lowercased().utf8)
         data.append(0)
         data.append(hmac(token, "Initiator"))
         return data
