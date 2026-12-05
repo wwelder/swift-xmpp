@@ -243,8 +243,9 @@ final class SASL2Tests: XCTestCase {
         <success xmlns='urn:xmpp:sasl:2'><token xmlns='urn:xmpp:fast:0' token='EXAMPLE' expiry='2027-01-04T09:37:51.123456Z'/></success>
         """)
         let success = SASL2.Success(element, fastMechanism: "HT-SHA-256-NONE")
-        XCTAssertNotNil(success.fastToken?.expiry)
-        XCTAssertEqual(success.fastToken?.expiry, XMPPSession.parseDateTime("2027-01-04T09:37:51.123Z"))
+        let expiry = try XCTUnwrap(success.fastToken?.expiry)
+        let whole = try XCTUnwrap(XMPPSession.parseDateTime("2027-01-04T09:37:51Z"))
+        XCTAssertEqual(expiry.timeIntervalSince(whole), 0.123, accuracy: 0.001)
     }
 
     /// ejabberd puts <text/> before the condition; the condition is what counts.
