@@ -431,21 +431,23 @@ public actor XMPPSession {
     /// Sign this device out for good: forget its FAST token on the server
     /// (XEP-0484 `invalidate='true'`) and in the store.
     ///
-    /// The token is deleted from the store even when the server cannot be
-    /// reached, so signing out never leaves a usable credential on the device;
-    /// a token the server still knows then expires on its own.
+    /// The token leaves the store before the server is contacted, so signing
+    /// out never leaves a usable credential on the device, however slow or
+    /// unreachable the server is, and even if the app quits while waiting. The
+    /// server is told with a copy held only in memory; a token it never hears
+    /// about expires on its own.
     public static func invalidateFASTToken(
         for jid: JID, store: FASTTokenStore, userAgent: UserAgent,
         connectHost: String? = nil, connectPort: Int = 5222,
         trustedCertificates: [Data] = [], pinnedCertificateSHA256: String? = nil
     ) async throws {
-        defer { store.deleteFASTToken(for: jid.bare) }
-        guard store.loadFASTToken(for: jid.bare) != nil else { return }
+        guard let token = store.loadFASTToken(for: jid.bare) else { return }
+        store.deleteFASTToken(for: jid.bare)
         let session = XMPPSession()
         try await session.runInvalidation(
-            jid: jid, store: store, userAgent: userAgent, connectHost: connectHost,
-            connectPort: connectPort, trustedCertificates: trustedCertificates,
-            pin: pinnedCertificateSHA256
+            jid: jid, store: MemoryFASTStore(token, for: jid.bare), userAgent: userAgent,
+            connectHost: connectHost, connectPort: connectPort,
+            trustedCertificates: trustedCertificates, pin: pinnedCertificateSHA256
         )
     }
 

@@ -113,26 +113,28 @@ final class AppModel {
     }
 
     func signOut() async {
-        await forgetAccount()
         phase = .signedOut
+        await forgetAccount()
     }
 
-    /// Invalidate the stored account's FAST token on the server and delete
-    /// it here, with or without an open session. The library deletes it even
-    /// when the server cannot be reached.
+    /// Forget the stored account here at once, then invalidate its FAST
+    /// token on the server, with or without an open session. The library
+    /// takes the token off the device before it waits for the server, so a
+    /// slow server or an app quit mid-way leaves nothing to sign in with.
     private func forgetAccount() async {
         let open = session
+        let kept = storedAccount.flatMap(JID.init)
         session = nil
         signedInAccount = nil
+        remember(nil)
         if let open {
             try? await open.signOut()
-        } else if let jid = storedAccount.flatMap(JID.init) {
+        } else if let kept {
             try? await XMPPSession.invalidateFASTToken(
-                for: jid, store: store, userAgent: userAgent, connectHost: connectHost,
+                for: kept, store: store, userAgent: userAgent, connectHost: connectHost,
                 connectPort: connectPort, trustedCertificates: trustedCertificates
             )
         }
-        remember(nil)
     }
 
     private func remember(_ account: String?) {
