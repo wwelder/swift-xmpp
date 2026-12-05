@@ -118,8 +118,9 @@ public actor XMPPSession {
     /// SASL, a stream restart, RFC 6120 binding, and no `from` on the stream.
     private var usesSASL2 = false
 
-    /// The account's server, where IQs "to the server" go.
-    var serverDomain: String? { jid?.domain }
+    /// The account's server, where IQs "to the server" go: the domain the
+    /// stream was opened to, which over SASL2 is the prepared one.
+    private(set) var serverDomain: String?
     private var reconnectAttempt = 0
     private var isReconnecting = false
     private var deliberatelyClosed = false
@@ -234,7 +235,7 @@ public actor XMPPSession {
         supportsClientState = features?.firstDescendant(xmlns: Namespace.clientState) != nil
         await enableStreamManagement()
 
-        return try await discoverCapabilities(domain: jid.domain, mechanisms: mechanisms)
+        return try await discoverCapabilities(domain: serverDomain ?? jid.domain, mechanisms: mechanisms)
     }
 
     /// Why a connection is being made, which decides how far it goes.
@@ -257,6 +258,7 @@ public actor XMPPSession {
         // stream that names its domain in another case. RFC 6120 SASL keeps
         // the address as given, as before.
         let jid = usesSASL2 ? (JID(given.bare) ?? given) : given
+        serverDomain = jid.domain
         transport.close()
         transport = StreamTransport()
         transport.pinnedCertificateSHA256 = pin
@@ -305,7 +307,9 @@ public actor XMPPSession {
         // there is no FAST token to take its place, and the device would be
         // signed in once and never again.
         if case .loginToken = credential { throw Failure.unsupported("FAST sign-in tokens") }
-        try await authenticate(jid: jid, credential: credential, mechanisms: mechanisms)
+        // The name as given: RFC 6120 SASL accepts it, as on main, and a
+        // server may keep its SASL names case-sensitive.
+        try await authenticate(jid: given, credential: credential, mechanisms: mechanisms)
         try await openStream(to: jid.domain, from: from) // §6.4.6: restart after SASL success
         if purpose == .session { try await bindResource() }
         return mechanisms
