@@ -112,6 +112,51 @@ final class StreamManagementTests: XCTestCase {
         XCTAssertEqual(toRetransmit, ["<message id='2'/>", "<message id='3'/>"])
     }
 
+    /// A request whose caller was told it failed is not sent again, and the
+    /// stanzas after it take its number, so the server's next `h` matches.
+    func testAWithdrawnRequestIsNotReplayed() {
+        var sm = enabled()
+        sm.countSent("<message id='1'/>")
+        sm.countSent("<iq id='q' type='set'/>", request: "q")
+        sm.countSent("<message id='2'/>")
+        sm.withdraw(requests: ["q"])
+
+        let toRetransmit = sm.handleResumed(
+            Stanza("resumed", ["xmlns": StreamManagement.namespace, "h": "1"])
+        )
+        XCTAssertEqual(toRetransmit, ["<message id='2'/>"])
+        XCTAssertEqual(sm.sent, 2)
+        // The server now counts message 2 as its second stanza from us.
+        XCTAssertEqual(sm.acknowledge(through: 2), [])
+    }
+
+    /// The same when the server did get the request before the drop.
+    func testAWithdrawnRequestTheServerGotChangesNoNumber() {
+        var sm = enabled()
+        sm.countSent("<iq id='q' type='get'/>", request: "q")
+        sm.countSent("<message id='1'/>")
+        sm.withdraw(requests: ["q"])
+
+        let toRetransmit = sm.handleResumed(
+            Stanza("resumed", ["xmlns": StreamManagement.namespace, "h": "1"])
+        )
+        XCTAssertEqual(toRetransmit, ["<message id='1'/>"])
+        XCTAssertEqual(sm.sent, 2)
+        XCTAssertEqual(sm.acknowledge(through: 1), ["<message id='1'/>"])
+        XCTAssertEqual(sm.acknowledge(through: 2), [])
+    }
+
+    /// Without a withdrawal, a resume renumbers nothing.
+    func testResumeKeepsTheNumbersWhenNothingIsWithdrawn() {
+        var sm = enabled()
+        sm.countSent("<message id='1'/>")
+        sm.countSent("<message id='2'/>")
+        sm.countSent("<message id='3'/>")
+        _ = sm.handleResumed(Stanza("resumed", ["xmlns": StreamManagement.namespace, "h": "1"]))
+        XCTAssertEqual(sm.sent, 3)
+        XCTAssertEqual(sm.acknowledge(through: 2), ["<message id='3'/>"])
+    }
+
     /// A refused resume is a new session. Replaying a queue into it would
     /// deliver stanzas the server already handled in the old one.
     func testFailedResumeDiscardsEverything() {

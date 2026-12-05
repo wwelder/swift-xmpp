@@ -964,7 +964,8 @@ public actor XMPPSession {
         let serialised = stanza.xml
         transport.send(serialised)
         if management.isEnabled, StreamManagement.isCountable(stanza) {
-            management.countSent(serialised)
+            let awaitsReply = stanza.name == "iq" && (stanza.type == "get" || stanza.type == "set")
+            management.countSent(serialised, request: awaitsReply ? stanza.id : nil)
         }
     }
 
@@ -1240,6 +1241,9 @@ public actor XMPPSession {
 
     private func failAllWaiters(with error: Error) {
         let waiting = elementContinuations + Array(iqContinuations.values)
+        // These callers hear that their requests failed, so a resumed stream
+        // must not send the requests again.
+        management.withdraw(requests: Set(iqContinuations.keys))
         elementContinuations = []
         elementWaiters = []
         iqContinuations = [:]
