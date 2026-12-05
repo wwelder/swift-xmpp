@@ -39,7 +39,8 @@ struct StreamManagement {
     /// Stanzas we sent that the server has not acknowledged. On resume these
     /// are retransmitted; without the queue "the connection came back" and "the
     /// message arrived" are different things and the user is not told which.
-    private(set) var unacknowledged: [(sequence: UInt32, stanza: String)] = []
+    /// `request` is the id of an IQ whose caller awaits the reply.
+    private(set) var unacknowledged: [(sequence: UInt32, stanza: String, request: String?)] = []
 
     /// How many stanzas we have received and handled.
     private(set) var received: UInt32 = 0
@@ -85,7 +86,17 @@ struct StreamManagement {
     mutating func handleResumed(_ element: Stanza) -> [String] {
         isEnabled = true
         let acknowledgedThrough = UInt32(element["h"] ?? "") ?? 0
-        return acknowledge(through: acknowledgedThrough)
+        acknowledge(through: acknowledgedThrough)
+        // What goes out again is numbered again from the server's `h`, in
+        // order. With nothing withdrawn no number changes. With a request
+        // withdrawn, the stanzas after it move up one, or the server's next
+        // `h` would leave one of them looking unacknowledged.
+        if Self.isAtOrBefore(acknowledgedThrough, sent) { sent = acknowledgedThrough }
+        unacknowledged = unacknowledged.map { entry in
+            sent &+= 1
+            return (sequence: sent, stanza: entry.stanza, request: entry.request)
+        }
+        return unacknowledged.map(\.stanza)
     }
 
     mutating func handleFailed() {
@@ -105,9 +116,19 @@ struct StreamManagement {
     }
 
     /// Call for every stanza sent, keeping it until the server acknowledges it.
-    mutating func countSent(_ serialised: String) {
+    /// `request` is the id of an IQ get or set whose reply someone awaits.
+    mutating func countSent(_ serialised: String, request: String? = nil) {
         sent &+= 1
-        unacknowledged.append((sequence: sent, stanza: serialised))
+        unacknowledged.append((sequence: sent, stanza: serialised, request: request))
+    }
+
+    /// The callers of these IQ requests have been told they failed, because
+    /// the connection dropped first. They are not sent again on resume: the
+    /// reply would reach nobody, and a caller that retried would have the
+    /// server run the request twice.
+    mutating func withdraw(requests ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        unacknowledged.removeAll { entry in entry.request.map { ids.contains($0) } ?? false }
     }
 
     var ackResponse: String {
