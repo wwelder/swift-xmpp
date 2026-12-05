@@ -60,6 +60,27 @@ final class LoginLinkParsingTests: XCTestCase {
         XCTAssertThrowsError(try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=a;host=x;host=y"))
     }
 
+    /// Decoding must not move the account: an encoded `@` or `/` would split
+    /// the JID somewhere else, and with it name another server.
+    func testDecodedPartsMustBeAJID() {
+        for link in [
+            "xmpp:juliet%40evil.example@capulet.lit?login;token=a",
+            "xmpp:juliet%2Fbalcony@capulet.lit?login;token=a",
+            "xmpp:jul%20iet@capulet.lit?login;token=a",
+            "xmpp:jul%00iet@capulet.lit?login;token=a",
+            "xmpp:jul%3Ciet@capulet.lit?login;token=a",
+            "xmpp:juliet@capulet.lit%40evil.example?login;token=a",
+            "xmpp:juliet@evil.example%2Fcapulet.lit?login;token=a",
+            "xmpp:juliet@capulet.lit%0A?login;token=a",
+        ] {
+            XCTAssertThrowsError(try LoginLink(parsing: link), link) {
+                XCTAssertEqual($0 as? LoginLink.ParseError, .noAccount, link)
+            }
+        }
+        // Characters a localpart may hold still pass.
+        XCTAssertEqual(try LoginLink(parsing: "xmpp:juliet.c+1@capulet.lit?login;token=a").jid.local, "juliet.c+1")
+    }
+
     func testResourceFragmentAndAuthorityAreIgnored() throws {
         XCTAssertEqual(try LoginLink(parsing: "xmpp:juliet@capulet.lit/balcony?login;token=a").jid.bare, "juliet@capulet.lit")
         XCTAssertEqual(try LoginLink(parsing: "xmpp:juliet@capulet.lit?login;token=a#frag").token, "a")

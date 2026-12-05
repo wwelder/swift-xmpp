@@ -59,6 +59,15 @@ public struct LoginLink: Equatable, Sendable {
         }
     }
 
+    /// Characters a localpart never contains (RFC 7622 §3.3.1), plus white
+    /// space and controls.
+    private static let notInLocalpart = CharacterSet(charactersIn: "\"&'/:<>@")
+        .union(.whitespacesAndNewlines).union(.controlCharacters)
+    /// Characters that would end or split a domainpart, plus white space and
+    /// controls.
+    private static let notInDomainpart = CharacterSet(charactersIn: "@/")
+        .union(.whitespacesAndNewlines).union(.controlCharacters)
+
     /// The credential to connect with, preferring the token.
     public var credential: Credential {
         if let token { return .loginToken(token) }
@@ -98,11 +107,14 @@ public struct LoginLink: Equatable, Sendable {
         }
 
         // A bare JID: a resource in the path is dropped, an absent localpart is
-        // not an account.
+        // not an account. Each part is checked after decoding: an encoded `@`
+        // or `/` would otherwise move the split and name another server.
         let bare = path.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
         guard let at = bare.firstIndex(of: "@"),
               let local = String(bare[..<at]).removingPercentEncoding, !local.isEmpty,
+              local.rangeOfCharacter(from: Self.notInLocalpart) == nil,
               let domain = String(bare[bare.index(after: at)...]).removingPercentEncoding, !domain.isEmpty,
+              domain.rangeOfCharacter(from: Self.notInDomainpart) == nil,
               let jid = JID("\(local)@\(domain.lowercased())") else {
             throw ParseError.noAccount
         }
