@@ -469,6 +469,22 @@ public actor XMPPSession {
     ) async throws {
         guard let token = store.loadFASTToken(for: jid.bare) else { return }
         store.deleteFASTToken(for: jid.bare)
+        try await invalidateFASTToken(
+            token, for: jid, userAgent: userAgent, connectHost: connectHost,
+            connectPort: connectPort, trustedCertificates: trustedCertificates,
+            pinnedCertificateSHA256: pinnedCertificateSHA256
+        )
+    }
+
+    /// Tell the server to forget a FAST token the caller has already taken
+    /// out of its store. For an app that must forget the account on the
+    /// device at once and may let the server part finish in the background,
+    /// such as when another account is signing in on the same device.
+    public static func invalidateFASTToken(
+        _ token: FASTToken, for jid: JID, userAgent: UserAgent,
+        connectHost: String? = nil, connectPort: Int = 5222,
+        trustedCertificates: [Data] = [], pinnedCertificateSHA256: String? = nil
+    ) async throws {
         let session = XMPPSession()
         try await session.runInvalidation(
             jid: jid, store: MemoryFASTStore(token, for: jid.bare), userAgent: userAgent,
