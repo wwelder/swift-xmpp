@@ -161,6 +161,9 @@ struct LinkView: View {
     @Environment(AppModel.self) private var model
     @State private var link: String?
     @State private var expires: Date?
+    /// When the shown code stops working: its expiry, or a minute after it
+    /// was fetched when the server gave none. The code is not shown past it.
+    @State private var deadline: Date?
     @State private var error: String?
     @State private var captured = UIScreen.main.isCaptured
 
@@ -170,33 +173,40 @@ struct LinkView: View {
                 ContentUnavailableView("Hidden while the screen is shared",
                                        systemImage: "eye.slash",
                                        description: Text("Stop recording or mirroring to see the code."))
-            } else if let link, let image = qrImage(link) {
-                if let account = model.signedInAccount {
-                    Text("Signs in as \(account)").font(.headline)
-                }
-                Image(uiImage: image)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 320)
-                    .accessibilityLabel("Sign-in code")
-                if let expires {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        let left = max(0, Int(expires.timeIntervalSince(context.date)))
-                        Text("Valid for \(left / 60):\(String(format: "%02d", left % 60))")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+            } else if let link, let deadline, let image = qrImage(link) {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    if context.date < deadline {
+                        VStack(spacing: 20) {
+                            if let account = model.signedInAccount {
+                                Text("Signs in as \(account)").font(.headline)
+                            }
+                            Image(uiImage: image)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: 320)
+                                .accessibilityLabel("Sign-in code")
+                            if expires != nil {
+                                let left = max(0, Int(deadline.timeIntervalSince(context.date)))
+                                Text("Valid for \(left / 60):\(String(format: "%02d", left % 60))")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button("Copy link") {
+                                // Local only, and gone from the clipboard when the token is.
+                                UIPasteboard.general.setItems(
+                                    [[UTType.plainText.identifier: link]],
+                                    options: [.localOnly: true, .expirationDate: deadline]
+                                )
+                            }
+                            Text("Scan this on the new device. It works once.")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        // Expired and not yet replaced: nothing to scan.
+                        ProgressView("Getting a new code…")
                     }
                 }
-                Button("Copy link") {
-                    // Local only, and gone from the clipboard when the token is.
-                    UIPasteboard.general.setItems(
-                        [[UTType.plainText.identifier: link]],
-                        options: [.localOnly: true, .expirationDate: expires ?? .now.addingTimeInterval(60)]
-                    )
-                }
-                Text("Scan this on the new device. It works once.")
-                    .foregroundStyle(.secondary)
             } else if let error {
                 Text(error).foregroundStyle(.red)
             } else {
@@ -209,7 +219,10 @@ struct LinkView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             captured = UIScreen.main.isCaptured
         }
-        .onDisappear { link = nil }
+        .onDisappear {
+            link = nil
+            deadline = nil
+        }
     }
 
     /// Fetch a link, wait until shortly before it lapses, fetch another.
@@ -217,16 +230,20 @@ struct LinkView: View {
         while !Task.isCancelled {
             do {
                 let fresh = try await model.createLink()
+                let lapses = fresh.expires ?? .now.addingTimeInterval(60)
                 link = fresh.link
                 expires = fresh.expires
+                deadline = lapses
                 error = nil
-                let lifetime = (fresh.expires ?? .now.addingTimeInterval(60)).timeIntervalSinceNow
-                try await Task.sleep(for: .seconds(max(5, lifetime - 10)))
+                // The floor keeps a code with a very short or skewed expiry
+                // from refetching in a loop; it is hidden at `deadline` anyway.
+                try await Task.sleep(for: .seconds(max(5, lapses.timeIntervalSinceNow - 10)))
             } catch is CancellationError {
                 return
             } catch {
                 self.error = error.localizedDescription
                 link = nil
+                deadline = nil
                 return
             }
         }
