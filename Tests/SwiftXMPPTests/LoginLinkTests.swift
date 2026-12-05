@@ -227,6 +227,16 @@ final class SASL2Tests: XCTestCase {
         XCTAssertEqual(success.fastToken?.expiry, ISO8601DateFormatter().date(from: "2027-01-04T09:37:51Z"))
     }
 
+    /// A FAST token's expiry may carry fractional seconds, of any length.
+    func testFASTTokenExpiryWithFractionalSeconds() throws {
+        let element = try parse("""
+        <success xmlns='urn:xmpp:sasl:2'><token xmlns='urn:xmpp:fast:0' token='EXAMPLE' expiry='2027-01-04T09:37:51.123456Z'/></success>
+        """)
+        let success = SASL2.Success(element, fastMechanism: "HT-SHA-256-NONE")
+        XCTAssertNotNil(success.fastToken?.expiry)
+        XCTAssertEqual(success.fastToken?.expiry, XMPPSession.parseDateTime("2027-01-04T09:37:51.123Z"))
+    }
+
     /// ejabberd puts <text/> before the condition; the condition is what counts.
     func testFailureCondition() throws {
         let element = try parse("""
@@ -269,6 +279,11 @@ final class LinkExpiryTests: XCTestCase {
         let whole = try XCTUnwrap(XMPPSession.parseDateTime("2026-12-05T10:05:00Z"))
         let fractional = try XCTUnwrap(XMPPSession.parseDateTime("2026-12-05T10:05:00.250Z"))
         XCTAssertEqual(fractional.timeIntervalSince(whole), 0.25, accuracy: 0.001)
+        // Any number of digits, not only three.
+        let micro = try XCTUnwrap(XMPPSession.parseDateTime("2026-12-05T10:05:00.250123Z"))
+        XCTAssertEqual(micro.timeIntervalSince(whole), 0.25, accuracy: 0.001)
+        let tenth = try XCTUnwrap(XMPPSession.parseDateTime("2026-12-05T10:05:00.5Z"))
+        XCTAssertEqual(tenth.timeIntervalSince(whole), 0.5, accuracy: 0.001)
         XCTAssertNil(XMPPSession.parseDateTime("soon"))
     }
 }

@@ -103,7 +103,7 @@ enum SASL2 {
                 fastToken = FASTToken(
                     token: value,
                     mechanism: fastMechanism ?? HT.sha256None,
-                    expiry: token["expiry"].flatMap { ISO8601DateFormatter().date(from: $0) }
+                    expiry: token["expiry"].flatMap(XMPPSession.parseDateTime)
                 )
             }
         }
