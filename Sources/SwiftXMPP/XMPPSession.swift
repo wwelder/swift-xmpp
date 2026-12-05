@@ -456,6 +456,10 @@ public actor XMPPSession {
         features = try await nextStreamFeatures()
         if purpose == .session {
             // RFC 6120 binding on the same stream. Not Bind 2: see SASL2.
+            guard features?.firstDescendant(xmlns: Namespace.bind) != nil else {
+                disconnect()
+                throw Failure.unsupported("resource binding without Bind 2")
+            }
             try await bindResource()
         }
     }
@@ -1044,6 +1048,11 @@ public actor XMPPSession {
     /// resume and is in fact unauthenticated.
     private func resumeSession(jid: JID) async throws {
         _ = try await establish(jid: jid, purpose: .resume)
+        // What the signed-in stream offers now, not what the first one did.
+        guard features?.firstDescendant(xmlns: Namespace.streamManagement) != nil else {
+            throw Failure.unsupported("stream resumption")
+        }
+        supportsClientState = features?.firstDescendant(xmlns: Namespace.clientState) != nil
 
         guard let request = management.resumeRequest() else {
             throw Failure.unexpected("no resumable session")
