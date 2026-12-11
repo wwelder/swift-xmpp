@@ -16,6 +16,26 @@
 import XCTest
 @testable import SwiftXMPP
 
+final class TLSBarrierTests: XCTestCase {
+    func testUnsecuredStreamCannotConfirmThePeer() {
+        let transport = StreamTransport()
+        let stream = InputStream(data: Data())
+        guard case .notYet = transport.checkPeer(on: stream) else {
+            return XCTFail("A stream without TLS peer evidence must not be trusted")
+        }
+        XCTAssertFalse(transport.isTLSVerified)
+    }
+
+    func testRejectedTLSSetupFailsWithoutOpeningTheBarrier() {
+        let transport = StreamTransport()
+        var failed = false
+        transport.onError = { _ in failed = true }
+        XCTAssertThrowsError(try transport.startTLS())
+        XCTAssertTrue(failed)
+        XCTAssertFalse(transport.isTLSVerified)
+    }
+}
+
 final class MechanismChoiceTests: XCTestCase {
     /// The consequence of getting this order wrong is the user's password sent
     /// to the server verbatim, on a server that would have accepted SCRAM.

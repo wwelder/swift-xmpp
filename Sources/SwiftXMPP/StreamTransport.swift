@@ -64,8 +64,8 @@ final class StreamTransport: NSObject, StreamDelegate {
     /// name `peerName` and be valid; only the anchor is added.
     var trustedCertificates: [Data] = []
 
-    /// Whether the peer is checked by `evaluate` rather than by CFStream.
-    private var verifiesPeerItself: Bool {
+    /// Custom anchors/pins replace CFStream's automatic trust decision.
+    private var usesCustomTrust: Bool {
         pinnedCertificateSHA256 != nil || !trustedCertificates.isEmpty
     }
 
@@ -105,7 +105,10 @@ final class StreamTransport: NSObject, StreamDelegate {
                 output.delegate = self
                 input.schedule(in: .current, forMode: .default)
                 output.schedule(in: .current, forMode: .default)
-                if directTLS { self.enableTLS() }
+                if directTLS {
+                    do { try self.enableTLS() }
+                    catch { self.finish(.failure(error)); self.close(); return }
+                }
                 input.open()
                 output.open()
                 while !Thread.current.isCancelled,
@@ -119,13 +122,24 @@ final class StreamTransport: NSObject, StreamDelegate {
 
     /// STARTTLS: turn on TLS over the already-open socket. The caller restarts
     /// the XMPP stream afterwards, as RFC 6120 §5.4.3.3 requires.
-    func startTLS() {
-        enableTLS()
+    func startTLS() throws {
+        try enableTLS()
     }
 
-    private var tlsEnabled = false
+    private let tlsLock = NSLock()
+    private var tlsState = (enabled: false, verified: false)
+    private var tlsEnabled: Bool {
+        get { tlsLock.withLock { tlsState.enabled } }
+        set { tlsLock.withLock { tlsState.enabled = newValue } }
+    }
+    private var verifiedPeer: Bool {
+        get { tlsLock.withLock { tlsState.verified } }
+        set { tlsLock.withLock { tlsState.verified = newValue } }
+    }
+    var isTLSVerified: Bool { tlsLock.withLock { tlsState.enabled && tlsState.verified } }
 
-    private func enableTLS() {
+    private func enableTLS() throws {
+        // Once STARTTLS begins, both directions wait for verified peer evidence.
         tlsEnabled = true
         var settings: [String: Any] = [
             kCFStreamSSLLevel as String: kCFStreamSocketSecurityLevelNegotiatedSSL,
@@ -133,14 +147,17 @@ final class StreamTransport: NSObject, StreamDelegate {
         if let peerName {
             settings[kCFStreamSSLPeerName as String] = peerName
         }
-        if verifiesPeerItself {
+        if usesCustomTrust {
             // Take validation into our own hands so the pin or the extra
-            // anchors can be applied; the full check is then `verifyPeer`
+            // anchors can be applied; the full check is then `checkPeer`
             // below, and nothing is written until it has passed.
             settings[kCFStreamSSLValidatesCertificateChain as String] = false
         }
-        input?.setProperty(settings, forKey: .init(rawValue: kCFStreamPropertySSLSettings as String))
-        output?.setProperty(settings, forKey: .init(rawValue: kCFStreamPropertySSLSettings as String))
+        let key = Stream.PropertyKey(rawValue: kCFStreamPropertySSLSettings as String)
+        let inputAccepted = input?.setProperty(settings, forKey: key) ?? false
+        let outputAccepted = output?.setProperty(settings, forKey: key) ?? false
+        // Paired streams may accept the shared settings only on the first call.
+        guard inputAccepted || outputAccepted else { failTLS(); throw Failure.tlsFailed }
     }
 
     func send(_ text: String) {
@@ -156,15 +173,17 @@ final class StreamTransport: NSObject, StreamDelegate {
         output?.close()
         thread?.cancel()
         thread = nil
+        tlsEnabled = false
+        verifiedPeer = false
+        queue.async { [weak self] in self?.pending.removeAll() }
     }
 
     private func flush() {
         guard let output, output.hasSpaceAvailable, !pending.isEmpty else { return }
-        // With our own validation the handshake completes before the peer is
-        // checked. Hold everything back until it has been: the first thing
+        // Hold everything back until the TLS peer has been checked: the first thing
         // written after STARTTLS names the account, and what follows is the
         // credential.
-        if tlsEnabled, verifiesPeerItself, !verifiedPeer {
+        if tlsEnabled, !verifiedPeer {
             switch checkPeer(on: output) {
             case .notYet: return
             case .trusted: break
@@ -180,19 +199,13 @@ final class StreamTransport: NSObject, StreamDelegate {
         if written > 0 { pending.removeFirst(written) }
     }
 
-    private var verifiedPeer = false
+    enum PeerCheck { case notYet, trusted, rejected }
 
-    private enum PeerCheck { case notYet, trusted, rejected }
-
-    /// With our own validation on, check the peer explicitly: a chain to a
+    /// Check the TLS peer explicitly: a chain to a
     /// system or added anchor that names `peerName`, or exactly the pinned
     /// certificate. A pin names one certificate outright, so it stands in for
     /// the whole check, as it always has.
-    private func checkPeer(on stream: Stream) -> PeerCheck {
-        guard verifiesPeerItself else {
-            verifiedPeer = true
-            return .trusted
-        }
+    func checkPeer(on stream: Stream) -> PeerCheck {
         guard let trust = stream.property(
             forKey: .init(rawValue: kCFStreamPropertySSLPeerTrust as String)
         ) else {
