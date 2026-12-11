@@ -230,7 +230,9 @@ final class StreamTransport: NSObject, StreamDelegate {
             return output.write(base, maxLength: pending.count)
         }
         if written > 0 { pending.removeFirst(written) }
-        if pending.isEmpty, closingLock.withLock({ finishing != nil }) { close() }
+        // CFStream accepting plaintext does not mean TLS has transmitted its
+        // buffered record. Keep the socket open for the peer's stream close;
+        // finish() has an independent fallback if no answer arrives.
     }
 
     enum PeerCheck { case notYet, trusted, rejected }
@@ -313,6 +315,7 @@ final class StreamTransport: NSObject, StreamDelegate {
             onError?(error)
         case .endEncountered:
             finish(.failure(Failure.closedByPeer))
+            if closingLock.withLock({ finishing != nil }) { close() }
             onError?(Failure.closedByPeer)
         default:
             break
