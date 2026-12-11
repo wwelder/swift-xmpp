@@ -571,8 +571,8 @@ public actor XMPPSession {
 
     public func disconnect() {
         deliberatelyClosed = true
-        transport.send("</stream:stream>")
-        transport.close()
+        let unavailable = boundJID == nil ? "" : Stanza("presence", ["type": "unavailable"]).xml
+        transport.finish(unavailable + "</stream:stream>")
     }
 
     private func openStream(to domain: String, from: String?) async throws {
