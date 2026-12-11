@@ -98,6 +98,7 @@ public actor XMPPSession {
     /// Stream features that arrived while nothing was waiting for them.
     private var unclaimedFeatures: Stanza?
     private var isSecure = false
+    private var authenticated = false
     private var management = StreamManagement()
 
     /// Kept so the session can re-establish itself without asking the caller
@@ -232,6 +233,7 @@ public actor XMPPSession {
         deliberatelyClosed = false
 
         let mechanisms = try await establish(jid: jid, purpose: .session)
+        authenticated = true
         supportsClientState = features?.firstDescendant(xmlns: Namespace.clientState) != nil
         await enableStreamManagement()
 
@@ -252,6 +254,7 @@ public actor XMPPSession {
     /// TCP, STARTTLS and authentication, then for a new session a bound
     /// resource. Returns the SASL mechanisms the server offered.
     private func establish(jid given: JID, purpose: Purpose) async throws -> [String] {
+        authenticated = false
         // Over SASL2 the account is presented prepared (RFC 7622): lowercased,
         // with no final dot. ejabberd 26.09 refuses a SASL2 name in another
         // case even with the right password, and issues no FAST token to a
@@ -571,6 +574,7 @@ public actor XMPPSession {
 
     public func disconnect() {
         deliberatelyClosed = true
+        authenticated = false
         let unavailable = boundJID == nil ? "" : Stanza("presence", ["type": "unavailable"]).xml
         transport.finish(unavailable + "</stream:stream>")
     }
@@ -1071,6 +1075,7 @@ public actor XMPPSession {
     /// resume and is in fact unauthenticated.
     private func resumeSession(jid: JID) async throws {
         _ = try await establish(jid: jid, purpose: .resume)
+        authenticated = true
         // What the signed-in stream offers now, not what the first one did.
         guard features?.firstDescendant(xmlns: Namespace.streamManagement) != nil else {
             throw Failure.unsupported("stream resumption")
@@ -1127,6 +1132,7 @@ public actor XMPPSession {
         // negotiation something is waiting for, and swallowing it deadlocks
         // the session.
         if element.xmlns == Namespace.streamManagement {
+            guard authenticated else { return }
             switch element.name {
             case "r":
                 // The server wants to know where we are. Answering promptly is
@@ -1155,7 +1161,7 @@ public actor XMPPSession {
         }
         // Counted before it is acted on: `h` means "received and handled", and
         // a stanza that throws on the way to a handler was still received.
-        if management.isEnabled, StreamManagement.isCountable(element) {
+        if authenticated, management.isEnabled, StreamManagement.isCountable(element) {
             management.countReceived()
         }
         if element.name == "iq", let id = element.id,
@@ -1206,6 +1212,7 @@ public actor XMPPSession {
     /// session: contacts coming and going, messages arriving, the server
     /// pushing roster changes.
     private func route(_ element: Stanza) {
+        guard authenticated, isSecure, transport.isTLSVerified, boundJID != nil else { return }
         switch element.name {
         case "message":
             if element.child("encrypted", xmlns: Namespace.omemo) != nil {
