@@ -604,9 +604,13 @@ public actor XMPPSession {
         guard response.name == "proceed" else {
             throw Failure.unexpected("STARTTLS was refused")
         }
-        transport.startTLS()
-        isSecure = true
+        try transport.startTLS()
         try await openStream(to: domain, from: from) // §5.4.3.3: the stream restarts
+        guard transport.isTLSVerified else {
+            disconnect()
+            throw Failure.insecureServer
+        }
+        isSecure = true
     }
 
     private func offeredMechanisms() -> [String] {
