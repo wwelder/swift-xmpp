@@ -9,7 +9,7 @@ final class EventAdmissionTests: XCTestCase {
     func testCoalescedBindReplyOpensAdmissionBeforeFollowingContent() throws {
         var admission = SessionAdmission()
         admission.beginBinding(id: "bind-fixture", account: "alice@example.org")
-        let parser = StreamParser()
+        var parser = StreamParser()
         let xml = "<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'>"
             + "<message><body>Too early</body></message>"
             + "<iq type='result' id='bind-fixture'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>alice@example.org/device</jid></bind></iq>"
