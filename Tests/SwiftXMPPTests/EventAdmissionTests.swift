@@ -6,6 +6,30 @@ import Network
 @testable import SwiftXMPP
 
 final class EventAdmissionTests: XCTestCase {
+    func testCoalescedBindReplyOpensAdmissionBeforeFollowingContent() throws {
+        var admission = SessionAdmission()
+        admission.beginBinding(id: "bind-fixture", account: "alice@example.org")
+        let parser = StreamParser()
+        let xml = "<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'>"
+            + "<message><body>Too early</body></message>"
+            + "<iq type='result' id='bind-fixture'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>alice@example.org/device</jid></bind></iq>"
+            + "<message><body>Valid early delivery</body></message>"
+        var bodies: [String] = []
+        for event in try parser.feed(Data(xml.utf8)) {
+            guard case let .element(stanza) = event else { continue }
+            _ = admission.acceptBinding(stanza)
+            if admission.authenticated, let body = stanza.childText("body") { bodies.append(body) }
+        }
+        XCTAssertEqual(bodies, ["Valid early delivery"])
+        admission.reset()
+        admission.beginBinding(id: "bind-fixture", account: "alice@example.org")
+        let wrong = Stanza("iq", ["type": "result", "id": "bind-fixture"], children: [
+            Stanza("bind", ["xmlns": "urn:ietf:params:xml:ns:xmpp-bind"], children: [Stanza("jid", text: "other@example.org/device")])
+        ])
+        XCTAssertNil(admission.acceptBinding(wrong))
+        XCTAssertFalse(admission.authenticated)
+    }
+
     func testPlaintextContentBeforeSTARTTLSIsNotDelivered() async throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)

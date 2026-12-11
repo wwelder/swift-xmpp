@@ -98,7 +98,7 @@ public actor XMPPSession {
     /// Stream features that arrived while nothing was waiting for them.
     private var unclaimedFeatures: Stanza?
     private var isSecure = false
-    private var authenticated = false
+    private var admission = SessionAdmission()
     private var management = StreamManagement()
 
     /// Kept so the session can re-establish itself without asking the caller
@@ -233,7 +233,6 @@ public actor XMPPSession {
         deliberatelyClosed = false
 
         let mechanisms = try await establish(jid: jid, purpose: .session)
-        authenticated = true
         supportsClientState = features?.firstDescendant(xmlns: Namespace.clientState) != nil
         await enableStreamManagement()
 
@@ -254,7 +253,7 @@ public actor XMPPSession {
     /// TCP, STARTTLS and authentication, then for a new session a bound
     /// resource. Returns the SASL mechanisms the server offered.
     private func establish(jid given: JID, purpose: Purpose) async throws -> [String] {
-        authenticated = false
+        admission.reset()
         // Over SASL2 the account is presented prepared (RFC 7622): lowercased,
         // with no final dot. ejabberd 26.09 refuses a SASL2 name in another
         // case even with the right password, and issues no FAST token to a
@@ -574,7 +573,7 @@ public actor XMPPSession {
 
     public func disconnect() {
         deliberatelyClosed = true
-        authenticated = false
+        admission.reset()
         let unavailable = boundJID == nil ? "" : Stanza("presence", ["type": "unavailable"]).xml
         transport.finish(unavailable + "</stream:stream>")
     }
@@ -698,17 +697,19 @@ public actor XMPPSession {
 
     private func bindResource() async throws {
         let id = UUID().uuidString
+        guard let account = jid?.bare else { throw Failure.unexpected("no account to bind") }
+        admission.beginBinding(id: id, account: account)
+        defer { admission.cancelBinding() }
         transport.send(
             Stanza("iq", ["type": "set", "id": id], children: [
                 Stanza("bind", ["xmlns": Namespace.bind]),
             ]).xml
         )
         let reply = try await waitForIQ(id: id)
-        guard let jid = reply.child("bind", xmlns: Namespace.bind)?.childText("jid") else {
-            throw Failure.unexpected("the server bound no resource")
+        guard admission.authenticated,
+              reply.child("bind", xmlns: Namespace.bind)?.childText("jid") == boundJID else {
+            throw Failure.unexpected("the server bound an unexpected account")
         }
-        boundJID = jid
-        ourBareJID = jid.split(separator: "/").first.map(String.init) ?? jid
     }
 
     /// XEP-0198. Requested after binding, because a managed stream counts
@@ -1075,7 +1076,7 @@ public actor XMPPSession {
     /// resume and is in fact unauthenticated.
     private func resumeSession(jid: JID) async throws {
         _ = try await establish(jid: jid, purpose: .resume)
-        authenticated = true
+        admission.resumeAuthenticated()
         // What the signed-in stream offers now, not what the first one did.
         guard features?.firstDescendant(xmlns: Namespace.streamManagement) != nil else {
             throw Failure.unsupported("stream resumption")
@@ -1126,13 +1127,18 @@ public actor XMPPSession {
     }
 
     private func deliver(_ element: Stanza) {
+        if isSecure, transport.isTLSVerified, !deliberatelyClosed,
+           let bound = admission.acceptBinding(element) {
+            boundJID = bound
+            ourBareJID = bound.split(separator: "/").first.map(String.init) ?? bound
+        }
         // The two elements that are pure bookkeeping are handled here and
         // dropped. `enabled` and `resumed` are applied here and then passed
         // on, and `failed` is passed on as it is: each is part of a
         // negotiation something is waiting for, and swallowing it deadlocks
         // the session.
         if element.xmlns == Namespace.streamManagement {
-            guard authenticated else { return }
+            guard admission.authenticated else { return }
             switch element.name {
             case "r":
                 // The server wants to know where we are. Answering promptly is
@@ -1161,7 +1167,7 @@ public actor XMPPSession {
         }
         // Counted before it is acted on: `h` means "received and handled", and
         // a stanza that throws on the way to a handler was still received.
-        if authenticated, management.isEnabled, StreamManagement.isCountable(element) {
+        if admission.authenticated, management.isEnabled, StreamManagement.isCountable(element) {
             management.countReceived()
         }
         if element.name == "iq", let id = element.id,
@@ -1212,7 +1218,7 @@ public actor XMPPSession {
     /// session: contacts coming and going, messages arriving, the server
     /// pushing roster changes.
     private func route(_ element: Stanza) {
-        guard authenticated, isSecure, transport.isTLSVerified, boundJID != nil else { return }
+        guard admission.authenticated, isSecure, transport.isTLSVerified, boundJID != nil else { return }
         switch element.name {
         case "message":
             if element.child("encrypted", xmlns: Namespace.omemo) != nil {
@@ -1273,6 +1279,28 @@ public actor XMPPSession {
         elementWaiters = []
         iqContinuations = [:]
         for continuation in waiting { continuation.resume(throwing: error) }
+    }
+}
+
+/// The binding response opens admission synchronously in parser order, before
+/// an async IQ waiter resumes. This keeps a coalesced following message.
+struct SessionAdmission {
+    private var binding: (id: String, account: String)?
+    private(set) var authenticated = false
+
+    mutating func reset() { binding = nil; authenticated = false }
+    mutating func beginBinding(id: String, account: String) { binding = (id, account); authenticated = false }
+    mutating func cancelBinding() { binding = nil }
+    mutating func resumeAuthenticated() { authenticated = true }
+
+    mutating func acceptBinding(_ reply: Stanza) -> String? {
+        guard let binding, reply.name == "iq", reply.type == "result", reply.id == binding.id,
+              let bound = reply.child("bind", xmlns: "urn:ietf:params:xml:ns:xmpp-bind")?.childText("jid"),
+              let bare = bound.split(separator: "/").first.map(String.init),
+              JID(bare)?.bare == binding.account else { return nil }
+        self.binding = nil
+        authenticated = true
+        return bound
     }
 }
 
