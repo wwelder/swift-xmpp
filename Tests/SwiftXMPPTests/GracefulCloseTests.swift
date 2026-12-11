@@ -36,6 +36,7 @@ final class GracefulCloseTests: XCTestCase {
         try await transport.connect(host: "127.0.0.1", port: Int(port.rawValue), directTLS: false)
         let final = "<presence type='unavailable'/></stream:stream>"
         transport.finish(final)
+        transport.send("must-not-follow-the-final-frame")
         await fulfillment(of: [closed], timeout: 3)
         XCTAssertEqual(lock.withLock { String(decoding: received, as: UTF8.self) }, final)
     }
