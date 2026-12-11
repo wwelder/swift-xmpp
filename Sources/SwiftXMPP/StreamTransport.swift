@@ -175,6 +175,7 @@ final class StreamTransport: NSObject, StreamDelegate {
         thread = nil
         tlsEnabled = false
         verifiedPeer = false
+        queue.async { [weak self] in self?.pending.removeAll() }
     }
 
     private func flush() {
