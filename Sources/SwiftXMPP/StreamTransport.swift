@@ -72,6 +72,7 @@ final class StreamTransport: NSObject, StreamDelegate {
     private var input: InputStream?
     private var output: OutputStream?
     private var pending = Data()
+    private let closingLock = NSLock()
     private var finishing: UUID?
     private let queue = DispatchQueue(label: "xmpp.transport")
     private var thread: Thread?
@@ -86,6 +87,7 @@ final class StreamTransport: NSObject, StreamDelegate {
         // A port comes from the caller's settings; outside this range
         // `UInt32(port)` below would trap instead of failing.
         guard (1...65535).contains(port) else { throw Failure.cannotConnect(host: host, port: port) }
+        closingLock.withLock { finishing = nil }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             let thread = Thread { [weak self] in
@@ -162,37 +164,51 @@ final class StreamTransport: NSObject, StreamDelegate {
     }
 
     func send(_ text: String) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.pending.append(Data(text.utf8))
-            self.flush()
+        closingLock.withLock {
+            guard finishing == nil else { return }
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.pending.append(Data(text.utf8))
+                self.flush()
+            }
         }
     }
 
     /// Drain a final stream close before dropping the socket. An immediate
     /// close after send() discards its queued bytes and leaves a resumable
-    /// session on the server. A blocked writer still closes within one second.
+    /// session on the server. An independent one-second fallback requests
+    /// closure even if the writer stalls.
     func finish(_ text: String) {
-        queue.async {
-            guard self.finishing == nil else { return }
+        closingLock.withLock {
+            guard finishing == nil else { return }
             let id = UUID()
-            self.finishing = id
-            self.pending.append(Data(text.utf8))
-            self.flush()
-            self.queue.asyncAfter(deadline: .now() + 1) {
-                if self.finishing == id { self.close() }
+            finishing = id
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                self.close(ifFinishing: id)
+            }
+            queue.async {
+                self.pending.append(Data(text.utf8))
+                self.flush()
             }
         }
     }
 
     func close() {
+        close(ifFinishing: nil)
+    }
+
+    private func close(ifFinishing id: UUID?) {
+        closingLock.lock()
+        defer { closingLock.unlock() }
+        if let id, finishing != id { return }
+        finishing = UUID() // Reject late writes until a new connection starts.
         input?.close()
         output?.close()
         thread?.cancel()
         thread = nil
         tlsEnabled = false
         verifiedPeer = false
-        queue.async { [weak self] in self?.pending.removeAll(); self?.finishing = nil }
+        queue.async { [weak self] in self?.pending.removeAll() }
     }
 
     private func flush() {
@@ -214,7 +230,7 @@ final class StreamTransport: NSObject, StreamDelegate {
             return output.write(base, maxLength: pending.count)
         }
         if written > 0 { pending.removeFirst(written) }
-        if pending.isEmpty, finishing != nil { close() }
+        if pending.isEmpty, closingLock.withLock({ finishing != nil }) { close() }
     }
 
     enum PeerCheck { case notYet, trusted, rejected }
