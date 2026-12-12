@@ -1,4 +1,4 @@
-// Login Links example app. Copyright (C) 2026 Baseco. AGPL-3.0.
+// Login Links example app. Copyright (C) 2026 Simcast Inc. AGPL-3.0.
 //
 // Sign in by scanning a code from a device that is already signed in, then
 // show such a code yourself. The flow of urn:xmpp:login-link:0:

@@ -1,6 +1,6 @@
 //
 // SwiftXMPP — an XMPP client core written from the specifications.
-// Copyright (C) 2026 Baseco. AGPL-3.0.
+// Copyright (C) 2026 Simcast Inc. AGPL-3.0.
 //
 // A command-line harness for driving the stack against a real server and a
 // real OMEMO peer. Not part of the shipped library.

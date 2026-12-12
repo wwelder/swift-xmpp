@@ -1,4 +1,4 @@
-// Login Links example app. Copyright (C) 2026 Baseco. AGPL-3.0.
+// Login Links example app. Copyright (C) 2026 Simcast Inc. AGPL-3.0.
 
 import Foundation
 import Security

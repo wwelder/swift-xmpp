@@ -1,6 +1,6 @@
 //
 // SwiftXMPP — an XMPP client core written from the specifications.
-// Copyright (C) 2026 Baseco.
+// Copyright (C) 2026 Simcast Inc.
 //
 // This program is free software: you can redistribute it and/or modify it
 // under the terms of the GNU Affero General Public License as published by the
