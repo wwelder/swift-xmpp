@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Baseco.
+// Copyright (C) 2026 Simcast Inc.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import XCTest
