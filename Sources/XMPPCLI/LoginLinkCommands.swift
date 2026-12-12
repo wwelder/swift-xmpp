@@ -1,6 +1,6 @@
 //
 // SwiftXMPP — an XMPP client core written from the specifications.
-// Copyright (C) 2026 Baseco. AGPL-3.0.
+// Copyright (C) 2026 Simcast Inc. AGPL-3.0.
 //
 // Login Links commands for the harness, so the flow can be run against a
 // server and another implementation from a script:
