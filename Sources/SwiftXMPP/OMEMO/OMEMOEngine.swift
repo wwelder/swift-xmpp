@@ -50,6 +50,10 @@ public actor OMEMOEngine {
     /// One ratchet per remote device we are talking to, keyed by "jid/deviceID".
     private var sessions: [String: DoubleRatchet] = [:]
 
+    /// Monotonically incremented on every durable state mutation so callers can
+    /// reject stale out-of-order snapshots during persistence.
+    private var stateRevision: UInt64 = 0
+
     // Strong: the bundle source is a collaborator the engine cannot work
     // without, not a delegate that may come and go. A weak reference here
     // silently nils out and turns every encrypt into a malformed-message error
@@ -67,6 +71,9 @@ public actor OMEMOEngine {
     }
 
     private struct StateSnapshot: Codable {
+        let version: Int
+        let deviceID: UInt32
+        let identityPublicKey: Data
         let signedPreKey: Data
         let signedPreKeyID: UInt32
         let oneTimePreKeys: [UInt32: Data]
@@ -77,12 +84,19 @@ public actor OMEMOEngine {
     /// prekeys, and active Double Ratchet sessions) for the same identity and device ID.
     public init(identity: IdentityKey, deviceID: UInt32, stateData: Data) throws {
         let snapshot = try JSONDecoder().decode(StateSnapshot.self, from: stateData)
+        guard snapshot.version == 1,
+              snapshot.deviceID == deviceID,
+              snapshot.identityPublicKey == identity.publicKey,
+              snapshot.signedPreKey.count == 32 else {
+            throw OMEMOError.malformedMessage
+        }
         self.identity = identity
         self.deviceID = deviceID
         self.signedPreKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: snapshot.signedPreKey)
         self.signedPreKeyID = snapshot.signedPreKeyID
         var otks: [UInt32: Curve25519.KeyAgreement.PrivateKey] = [:]
         for (id, raw) in snapshot.oneTimePreKeys {
+            guard raw.count == 32 else { throw OMEMOError.malformedMessage }
             otks[id] = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw)
         }
         self.oneTimePreKeys = otks
@@ -95,22 +109,35 @@ public actor OMEMOEngine {
 
     /// Export signed prekey, remaining one-time prekeys, and active Double Ratchet sessions.
     public func exportState() throws -> Data {
+        try exportStateWithRevision().data
+    }
+
+    /// Export state paired with its monotonic revision number for serialized persistence.
+    public func exportStateWithRevision() throws -> (revision: UInt64, data: Data) {
         let snapshot = StateSnapshot(
+            version: 1,
+            deviceID: deviceID,
+            identityPublicKey: identity.publicKey,
             signedPreKey: signedPreKey.rawRepresentation,
             signedPreKeyID: signedPreKeyID,
             oneTimePreKeys: oneTimePreKeys.mapValues(\.rawRepresentation),
             sessions: sessions.mapValues { $0.exportSnapshot() }
         )
-        return try JSONEncoder().encode(snapshot)
+        return (stateRevision, try JSONEncoder().encode(snapshot))
     }
 
     /// Replenish one-time prekeys if the pool drops below `minimum`. Returns true if
     /// new prekeys were generated and the bundle should be republished.
     public func replenishPreKeysIfNeeded(minimum: Int = 20, target: Int = 100) -> Bool {
-        guard oneTimePreKeys.count < minimum else { return false }
+        guard oneTimePreKeys.count < minimum, target > oneTimePreKeys.count else { return false }
         while oneTimePreKeys.count < target {
-            oneTimePreKeys[UInt32.random(in: 1...UInt32.max)] = Curve25519.KeyAgreement.PrivateKey()
+            var candidate = UInt32.random(in: 1...UInt32.max)
+            while oneTimePreKeys[candidate] != nil {
+                candidate = UInt32.random(in: 1...UInt32.max)
+            }
+            oneTimePreKeys[candidate] = Curve25519.KeyAgreement.PrivateKey()
         }
+        stateRevision += 1
         return true
     }
 
@@ -147,34 +174,62 @@ public actor OMEMOEngine {
 
     /// Encrypt a body for every device a contact has published, starting a
     /// session (via the peer's bundle) with any we have not met.
+    /// Fetches all missing bundles before mutating any session state so partial
+    /// network failures or concurrent calls never corrupt established ratchets.
     public func encrypt(_ plaintext: Data, for jid: String) async throws -> EncryptedElement.Message {
+        try await encryptAndPersist(plaintext, for: jid, persist: nil)
+    }
+
+    /// Atomically encrypt for all recipient devices and invoke `persist` with the
+    /// resulting snapshot BEFORE committing the advanced ratchets into memory.
+    /// If `persist` throws, no ratchet state is mutated and the error is rethrown.
+    public func encryptAndPersist(
+        _ plaintext: Data,
+        for jid: String,
+        persist: ((UInt64, Data) throws -> Void)?
+    ) async throws -> EncryptedElement.Message {
         guard let source = bundleSource else { throw OMEMOError.malformedMessage }
-        let devices = try await source.deviceIDs(for: jid)
+        let canonicalJID = JID(jid)?.bare ?? jid.lowercased()
+        let devices = try await source.deviceIDs(for: canonicalJID)
         guard !devices.isEmpty else { throw OMEMOError.noRecipientDevices }
-        let (payload, iv, keyAndTag) = try EncryptedElement.encryptBody(plaintext)
 
-        var keys: [EncryptedElement.Key] = []
+        // Phase 1 (async): fetch all missing bundles without mutating any session.
+        var fetchedBundles: [UInt32: OMEMOBundle] = [:]
         for device in devices {
-            let sessionKey = "\(jid)/\(device)"
-            var isPreKey = false
-
+            let sessionKey = "\(canonicalJID)/\(device)"
             if sessions[sessionKey] == nil {
-                let bundle = try await source.bundle(for: jid, deviceID: device)
-                try startOutgoingSession(with: bundle, key: sessionKey)
+                fetchedBundles[device] = try await source.bundle(for: canonicalJID, deviceID: device)
+            }
+        }
+
+        // Phase 2 (synchronous, atomic inside actor): re-check `sessions[sessionKey]`
+        // in case a concurrent call initialized a session while we awaited bundles,
+        // advance staged copies, persist before committing, then commit all at once.
+        let (payload, iv, keyAndTag) = try EncryptedElement.encryptBody(plaintext)
+        var stagedSessions = sessions
+        var keys: [EncryptedElement.Key] = []
+
+        for device in devices {
+            let sessionKey = "\(canonicalJID)/\(device)"
+            var isPreKey = false
+            var preKeyContext: PreKeyContext?
+
+            if stagedSessions[sessionKey] == nil {
+                guard let bundle = fetchedBundles[device] else {
+                    throw OMEMOError.malformedMessage
+                }
+                let (newRatchet, ctx) = try makeOutgoingSession(with: bundle)
+                stagedSessions[sessionKey] = newRatchet
+                preKeyContext = ctx
                 isPreKey = true
             }
 
-            // A struct in a dictionary is not a mutable lvalue; take it out,
-            // advance it, put it back, or the ratchet never moves.
-            var ratchet = sessions[sessionKey]!
+            var ratchet = stagedSessions[sessionKey]!
             let encrypted = try ratchet.encrypt(keyAndTag)
-            sessions[sessionKey] = ratchet
+            stagedSessions[sessionKey] = ratchet
 
-            // The first message of a session is a PreKeySignalMessage: it wraps
-            // the ratchet message together with everything the recipient needs
-            // to run X3DH. Later messages are the ratchet message alone.
             let blob: Data
-            if isPreKey, let ctx = pendingPreKeyHeaders.removeValue(forKey: sessionKey) {
+            if isPreKey, let ctx = preKeyContext {
                 blob = PreKeySignalMessage(
                     registrationId: deviceID,
                     preKeyId: ctx.oneTimePreKeyID,
@@ -190,6 +245,24 @@ public actor OMEMOEngine {
         }
 
         guard !keys.isEmpty else { throw OMEMOError.noRecipientDevices }
+
+        let nextRevision = stateRevision + 1
+        if let persist {
+            let snapshot = StateSnapshot(
+                version: 1,
+                deviceID: deviceID,
+                identityPublicKey: identity.publicKey,
+                signedPreKey: signedPreKey.rawRepresentation,
+                signedPreKeyID: signedPreKeyID,
+                oneTimePreKeys: oneTimePreKeys.mapValues(\.rawRepresentation),
+                sessions: stagedSessions.mapValues { $0.exportSnapshot() }
+            )
+            let data = try JSONEncoder().encode(snapshot)
+            try persist(nextRevision, data)
+        }
+
+        sessions = stagedSessions
+        stateRevision = nextRevision
         return EncryptedElement.Message(senderDeviceID: deviceID, keys: keys, payload: payload, iv: iv)
     }
 
@@ -198,23 +271,28 @@ public actor OMEMOEngine {
     /// Decrypt an `<encrypted>` message from a contact. Returns nil for a
     /// key-transport message (no body) after processing its session material,
     /// which is how a peer silently establishes or heals a session.
+    /// One-time prekeys and session updates are committed only after both
+    /// SignalMessage MAC verification and payload AEAD decryption succeed.
     public func decrypt(
         _ message: EncryptedElement.Message, from jid: String
     ) async throws -> Data? {
-        let sessionKey = "\(jid)/\(message.senderDeviceID)"
+        let canonicalJID = JID(jid)?.bare ?? jid.lowercased()
+        let sessionKey = "\(canonicalJID)/\(message.senderDeviceID)"
 
         // Find the key blob addressed to us.
         guard let ourKey = message.keys.first(where: { $0.deviceID == deviceID }) else {
-            // Not for this device. Common and not an error - a message fans out
-            // to every device, including ones that are not us.
             return nil
         }
 
         let keyAndTag: Data
+        let updatedRatchet: DoubleRatchet
+        var consumedPreKeyID: UInt32?
+
         if ourKey.isPreKey {
-            keyAndTag = try startIncomingSession(
-                preKeyData: ourKey.data, from: jid, sessionKey: sessionKey
-            )
+            let incoming = try decryptIncomingPreKeySession(preKeyData: ourKey.data)
+            keyAndTag = incoming.plaintext
+            updatedRatchet = incoming.ratchet
+            consumedPreKeyID = incoming.consumedPreKeyID
         } else {
             guard var ratchet = sessions[sessionKey] else { throw OMEMOError.malformedMessage }
             keyAndTag = try ratchet.decrypt(
@@ -223,43 +301,49 @@ public actor OMEMOEngine {
                     ciphertext: ourKey.data
                 )
             )
-            sessions[sessionKey] = ratchet
+            updatedRatchet = ratchet
         }
 
-        guard let payload = message.payload, let iv = message.iv else { return nil } // key-transport
-        return try EncryptedElement.decryptBody(payload: payload, iv: iv, keyAndTag: keyAndTag)
+        // Verify AEAD payload BEFORE mutating `sessions` or deleting any one-time prekey.
+        let decryptedBody: Data?
+        if let payload = message.payload, let iv = message.iv {
+            decryptedBody = try EncryptedElement.decryptBody(payload: payload, iv: iv, keyAndTag: keyAndTag)
+        } else {
+            decryptedBody = nil // key-transport
+        }
+
+        if let consumedPreKeyID {
+            oneTimePreKeys[consumedPreKeyID] = nil
+        }
+        sessions[sessionKey] = updatedRatchet
+        stateRevision += 1
+        return decryptedBody
     }
 
     // MARK: sessions
 
-    private func startOutgoingSession(with bundle: OMEMOBundle, key: String) throws {
+    private func makeOutgoingSession(with bundle: OMEMOBundle) throws -> (DoubleRatchet, PreKeyContext) {
         let result = try X3DH.initiate(ourIdentity: identity, theirBundle: OMEMOBundle.x3dh(from: bundle))
-        // The first message's key blob is a PreKeySignalMessage, so the header
-        // carries our ephemeral and the prekey ids the peer must use. That is
-        // assembled in the ratchet's first output, below, via the pre-key path.
         let ratchet = try DoubleRatchet.initiating(
             sharedSecret: result.sharedSecret,
             remoteRatchetKey: SignalWire.normalize(bundle.signedPreKeyPublic),
             selfIdentity: identity.publicKey,
             remoteIdentity: SignalWire.normalize(bundle.identityKey)
         )
-        sessions[key] = ratchet
-        pendingPreKeyHeaders[key] = PreKeyContext(
+        let ctx = PreKeyContext(
             ephemeral: result.ephemeralPublicKey,
             identity: identity.publicKey,
             signedPreKeyID: bundle.signedPreKeyID,
             oneTimePreKeyID: bundle.preKeys.first?.id
         )
+        return (ratchet, ctx)
     }
 
-    private func startIncomingSession(
-        preKeyData: Data, from jid: String, sessionKey: String
-    ) throws -> Data {
+    private func decryptIncomingPreKeySession(
+        preKeyData: Data
+    ) throws -> (plaintext: Data, ratchet: DoubleRatchet, consumedPreKeyID: UInt32) {
         let preKey = try PreKeySignalMessage.parse(preKeyData)
         guard let preKeyId = preKey.preKeyId, let otk = oneTimePreKeys[preKeyId] else {
-            // The one-time prekey is gone: already used, or a replay. Either way
-            // X3DH cannot complete, and completing it with the wrong key would
-            // be worse than failing.
             throw OMEMOError.malformedMessage
         }
         let secret = try X3DH.respond(
@@ -269,8 +353,6 @@ public actor OMEMOEngine {
             theirIdentityPublicKey: preKey.identityKey,
             theirEphemeralPublicKey: preKey.baseKey
         )
-        oneTimePreKeys[preKeyId] = nil // consumed exactly once
-
         var ratchet = DoubleRatchet.responding(
             sharedSecret: secret, ourRatchetPrivate: signedPreKey,
             selfIdentity: identity.publicKey, remoteIdentity: SignalWire.normalize(preKey.identityKey)
@@ -281,8 +363,7 @@ public actor OMEMOEngine {
                 ciphertext: preKey.message
             )
         )
-        sessions[sessionKey] = ratchet
-        return plaintext
+        return (plaintext, ratchet, preKeyId)
     }
 
     private struct PreKeyContext {
@@ -291,7 +372,6 @@ public actor OMEMOEngine {
         let signedPreKeyID: UInt32
         let oneTimePreKeyID: UInt32?
     }
-    private var pendingPreKeyHeaders: [String: PreKeyContext] = [:]
 }
 
 extension OMEMOBundle {

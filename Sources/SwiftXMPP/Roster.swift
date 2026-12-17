@@ -299,10 +299,8 @@ public struct Message: Identifiable, Equatable, Sendable {
             return raw
         }
         let parsedOriginID = nonEmpty(stanza.child("origin-id", xmlns: "urn:xmpp:sid:0")?["id"])
-        let ownArchiveStanzaID = nonEmpty(
-            stanza.childrenNamed("stanza-id", xmlns: "urn:xmpp:sid:0")
-                .first(where: { $0["by"] == ourBareJID })?["id"]
-        )
+        let ownArchiveStanzaID = stanza.childrenNamed("stanza-id", xmlns: "urn:xmpp:sid:0")
+            .first(where: { $0["by"] == ourBareJID && !($0["id"] ?? "").isEmpty })?["id"]
         originID = parsedOriginID
         stanzaID = nonEmpty(archiveID) ?? ownArchiveStanzaID
         id = nonEmpty(stanza.id) ?? parsedOriginID ?? stanzaID ?? UUID().uuidString

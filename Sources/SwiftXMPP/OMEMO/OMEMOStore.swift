@@ -27,12 +27,12 @@ public protocol OMEMOKeyStore: AnyObject {
     func saveIdentity(seed: Data, deviceID: UInt32)
     /// Optional durable persistence for prekeys and Double Ratchet sessions so
     /// established sessions survive app relaunches and session replacements.
-    func loadState() -> Data?
+    func loadState() throws -> Data?
     func saveState(_ data: Data) throws
 }
 
 public extension OMEMOKeyStore {
-    func loadState() -> Data? { nil }
+    func loadState() throws -> Data? { nil }
     func saveState(_ data: Data) throws {}
 }
 

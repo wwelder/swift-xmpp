@@ -808,39 +808,85 @@ public actor XMPPSession {
 
     // MARK: OMEMO
 
-    private var omemo: OMEMOEngine?
-    public var omemoDeviceID: UInt32? { get async { await omemo?.deviceID } }
-    private var omemoStore: OMEMOKeyStore?
+    private final class SerializedOMEMOStateWriter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let store: OMEMOKeyStore
+        private var lastRevision: UInt64 = 0
 
-    /// Turn on OMEMO for this session: create or restore our identity and
-    /// device, publish our bundle, and add our device id to the list, so peers
-    /// can start encrypting to us. Idempotent.
-    ///
-    /// `store` persists the identity across launches; without it every launch
-    /// is a new device, which peers see as a new unverified key.
+        init(store: OMEMOKeyStore) {
+            self.store = store
+        }
+
+        func write(revision: UInt64, data: Data) throws {
+            try lock.withLock {
+                guard revision >= lastRevision else { return }
+                try store.saveState(data)
+                lastRevision = revision
+            }
+        }
+    }
+
+    private var omemo: OMEMOEngine?
+    public var omemoDeviceID: UInt32? { get async { omemo?.deviceID } }
+    private var omemoStore: OMEMOKeyStore?
+    private var omemoStateWriter: SerializedOMEMOStateWriter?
+    private var isPreparingOMEMO = false
+    private var prepareOMEMOWaiters: [CheckedContinuation<Void, Error>] = []
+    private var encryptedQueue: [(element: Stanza, bareFrom: String)] = []
+    private var processingEncryptedQueue = false
+    var joinedRooms: Set<String> = []
+
     /// Initialize the local OMEMO engine from `store` BEFORE sending initial `<presence/>`
     /// so queued offline encrypted messages can be decrypted immediately upon arrival.
-    /// Persists any newly created identity and prekey state before returning; throws if
-    /// durable storage fails so an unpersisted device identity is never published.
+    /// Propagates storage and state-decoding errors instead of silently resetting sessions.
     public func prepareOMEMO(store: OMEMOKeyStore) async throws {
-        guard omemo == nil else { return }
-        omemoStore = store
-        let engine: OMEMOEngine
-        if let saved = store.loadIdentity() {
-            if let stateData = store.loadState(),
-               let restored = try? OMEMOEngine(identity: saved.identity, deviceID: saved.deviceID, stateData: stateData) {
-                engine = restored
-            } else {
-                engine = OMEMOEngine(identity: saved.identity, deviceID: saved.deviceID)
-                try store.saveState(try await engine.exportState())
+        if omemo != nil { return }
+        if isPreparingOMEMO {
+            try await withCheckedThrowingContinuation { continuation in
+                prepareOMEMOWaiters.append(continuation)
             }
-        } else {
-            engine = OMEMOEngine()
-            store.saveIdentity(seed: await engine.identitySeed, deviceID: engine.deviceID)
-            try store.saveState(try await engine.exportState())
+            return
         }
-        await engine.setBundleSource(PEPBundleSource(session: self))
-        omemo = engine
+        isPreparingOMEMO = true
+        do {
+            let writer = SerializedOMEMOStateWriter(store: store)
+            let engine: OMEMOEngine
+            if let saved = store.loadIdentity() {
+                if let stateData = try store.loadState() {
+                    engine = try OMEMOEngine(identity: saved.identity, deviceID: saved.deviceID, stateData: stateData)
+                } else {
+                    engine = OMEMOEngine(identity: saved.identity, deviceID: saved.deviceID)
+                    let (rev, data) = try await engine.exportStateWithRevision()
+                    try writer.write(revision: rev, data: data)
+                }
+            } else {
+                engine = OMEMOEngine()
+                store.saveIdentity(seed: await engine.identitySeed, deviceID: engine.deviceID)
+                guard let verified = store.loadIdentity(), verified.deviceID == engine.deviceID else {
+                    throw OMEMOError.storageUnavailable
+                }
+                let (rev, data) = try await engine.exportStateWithRevision()
+                try writer.write(revision: rev, data: data)
+            }
+            await engine.setBundleSource(PEPBundleSource(session: self))
+            omemoStore = store
+            omemoStateWriter = writer
+            omemo = engine
+            isPreparingOMEMO = false
+            let waiters = prepareOMEMOWaiters
+            prepareOMEMOWaiters = []
+            for waiter in waiters { waiter.resume() }
+            if !encryptedQueue.isEmpty, !processingEncryptedQueue {
+                processingEncryptedQueue = true
+                Task { await drainEncryptedQueue() }
+            }
+        } catch {
+            isPreparingOMEMO = false
+            let waiters = prepareOMEMOWaiters
+            prepareOMEMOWaiters = []
+            for waiter in waiters { waiter.resume(throwing: error) }
+            throw error
+        }
     }
 
     /// Publish this device's OMEMO prekey bundle and device list to PEP.
@@ -858,11 +904,10 @@ public actor XMPPSession {
         try await publishOMEMO()
     }
 
-    private func persistOMEMOState() async {
-        guard let omemo, let omemoStore else { return }
-        if let data = try? await omemo.exportState() {
-            try? omemoStore.saveState(data)
-        }
+    private func persistOMEMOState() async throws {
+        guard let omemo, let writer = omemoStateWriter else { return }
+        let (rev, data) = try await omemo.exportStateWithRevision()
+        try writer.write(revision: rev, data: data)
     }
 
     private func publishOMEMOBundle() async throws {
@@ -906,8 +951,12 @@ public actor XMPPSession {
         plaintextFallback: Bool = false
     ) async throws -> Message {
         guard let omemo else { throw OMEMOError.malformedMessage }
-        let encrypted = try await omemo.encrypt(Data(body.utf8), for: jid)
-        await persistOMEMOState()
+        let canonicalJID = JID(jid)?.bare ?? jid.lowercased()
+        let writer = omemoStateWriter
+        // Atomically encrypt and durably persist state BEFORE transmitting on the wire.
+        let encrypted = try await omemo.encryptAndPersist(Data(body.utf8), for: canonicalJID) { rev, data in
+            try writer?.write(revision: rev, data: data)
+        }
         let id = UUID().uuidString
         var children: [Stanza] = [encrypted.element()]
         if plaintextFallback {
@@ -920,11 +969,11 @@ public actor XMPPSession {
         }
         // EME (XEP-0380): tell a receiving client what it failed to decrypt.
         children.append(Stanza("encryption", ["xmlns": "urn:xmpp:eme:0", "namespace": Namespace.omemo]))
-        sendCounted(Stanza("message", ["to": jid, "type": "chat", "id": id, "from": ourBareJID], children: children))
+        sendCounted(Stanza("message", ["to": canonicalJID, "type": "chat", "id": id, "from": ourBareJID], children: children))
         requestAcknowledgement()
         return Message(
             id: id,
-            counterpart: jid,
+            counterpart: canonicalJID,
             body: body,
             isOutgoing: true,
             timestamp: Date(),
@@ -933,40 +982,66 @@ public actor XMPPSession {
         )
     }
 
+    private func enqueueEncryptedMessage(_ element: Stanza, from bareFrom: String) {
+        encryptedQueue.append((element, bareFrom))
+        guard !processingEncryptedQueue, !isPreparingOMEMO else { return }
+        processingEncryptedQueue = true
+        Task { await drainEncryptedQueue() }
+    }
+
+    private func drainEncryptedQueue() async {
+        while !encryptedQueue.isEmpty {
+            let next = encryptedQueue.removeFirst()
+            await handleEncryptedMessage(next.element, from: next.bareFrom)
+        }
+        processingEncryptedQueue = false
+    }
+
     private func handleEncryptedMessage(_ element: Stanza, from bareFrom: String) async {
         guard let omemo,
               let encryptedElement = element.child("encrypted", xmlns: Namespace.omemo),
               let encrypted = EncryptedElement.parse(encryptedElement)
         else { return }
+        let canonicalFrom = JID(bareFrom)?.bare ?? bareFrom.lowercased()
         let replyTo = element.child("reply", xmlns: Namespace.replies)?["id"]
         let cleanReply = replyTo?.isEmpty == false ? replyTo : nil
+        let msgTimestamp: Date
+        if let stamp = element.child("delay")?["stamp"], let parsed = Message.parseISO8601(stamp) {
+            msgTimestamp = parsed
+        } else {
+            msgTimestamp = Date()
+        }
         do {
-            guard let plaintext = try await omemo.decrypt(encrypted, from: bareFrom) else {
-                await persistOMEMOState()
-                return
+            let plaintext = try await omemo.decrypt(encrypted, from: canonicalFrom)
+            let replenished = await omemo.replenishPreKeysIfNeeded()
+            // Persist state (including any newly generated OPKs) BEFORE publishing to PEP.
+            do {
+                try await persistOMEMOState()
+                if replenished {
+                    try? await publishOMEMOBundle()
+                }
+            } catch {
+                // Do not publish newly generated OPKs whose private keys could not be persisted.
             }
-            if await omemo.replenishPreKeysIfNeeded() {
-                try? await publishOMEMOBundle()
-            }
-            await persistOMEMOState()
+            guard let plaintext else { return } // key-transport
             emit(.message(Message(
                 id: element.id?.isEmpty == false ? element.id! : UUID().uuidString,
-                counterpart: bareFrom,
+                counterpart: canonicalFrom,
                 body: String(decoding: plaintext, as: UTF8.self),
                 isOutgoing: false,
-                timestamp: Date(),
+                timestamp: msgTimestamp,
                 replyToID: cleanReply,
                 isEncrypted: true
             )))
         } catch {
             emit(.message(Message(
                 id: element.id?.isEmpty == false ? element.id! : UUID().uuidString,
-                counterpart: bareFrom,
+                counterpart: canonicalFrom,
                 body: "[could not decrypt this OMEMO message]",
                 isOutgoing: false,
-                timestamp: Date(),
-                replyToID: cleanReply,
-                isEncrypted: true
+                timestamp: msgTimestamp,
+                replyToID: nil,
+                isEncrypted: false
             )))
         }
     }
@@ -1577,14 +1652,19 @@ public actor XMPPSession {
                 mamCollectors[mam.queryID]?.append(mam.entry)
                 return
             }
-            if element.child("encrypted", xmlns: Namespace.omemo) != nil {
-                let from = element.from ?? ""
-                let bareFrom = from.split(separator: "/").first.map(String.init) ?? from
-                Task { await handleEncryptedMessage(element, from: bareFrom) }
-                return
-            }
             let effective = Self.unwrapCarbon(element, ourBareJID: ourBareJID) ?? element
             guard effective.type != "error" else { return }
+            let effectiveFrom = effective.from ?? ""
+            let bareFrom = effectiveFrom.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? effectiveFrom
+            let canonicalFrom = JID(bareFrom)?.bare ?? bareFrom.lowercased()
+            // XEP-0045 §7.5: Do not collapse MUC Private Messages into 1-to-1 chats under the bare room JID.
+            if effective.child("x", xmlns: MUCNS.mucUser) != nil || joinedRooms.contains(canonicalFrom) {
+                return
+            }
+            if effective.child("encrypted", xmlns: Namespace.omemo) != nil {
+                enqueueEncryptedMessage(effective, from: canonicalFrom)
+                return
+            }
             if let retraction = Self.parseRetraction(effective, ourBareJID: ourBareJID) {
                 emit(.retraction(retraction))
                 return
@@ -1606,12 +1686,19 @@ public actor XMPPSession {
                 emit(.message(message))
             }
         case "presence":
-            // Subscription handshakes are not availability and must not be
-            // shown as a contact coming online.
+            // Subscription handshakes, errors, and probes are not contact availability.
             guard element.type != "subscribe", element.type != "subscribed",
-                  element.type != "unsubscribe", element.type != "unsubscribed" else { return }
+                  element.type != "unsubscribe", element.type != "unsubscribed",
+                  element.type != "error", element.type != "probe" else { return }
             if let roomPresence = RoomPresence(from: element) {
-                emit(.roomPresence(roomPresence))
+                // Only emit roomPresence for rooms we actually joined (prevents 1-to-1 spoofing).
+                if joinedRooms.contains(roomPresence.roomJID) {
+                    emit(.roomPresence(roomPresence))
+                }
+                return
+            }
+            // Do not leak MUC-namespaced presence into 1-to-1 ContactPresence.
+            if element.child("x", xmlns: MUCNS.muc) != nil || element.child("x", xmlns: MUCNS.mucUser) != nil {
                 return
             }
             emit(.presence(ContactPresence(from: element)))

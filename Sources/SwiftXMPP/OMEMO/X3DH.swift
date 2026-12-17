@@ -158,6 +158,7 @@ public enum OMEMOError: Error, LocalizedError {
     case skippedTooManyMessages
     case malformedMessage
     case noRecipientDevices
+    case storageUnavailable
 
     public var errorDescription: String? {
         switch self {
@@ -171,6 +172,8 @@ public enum OMEMOError: Error, LocalizedError {
             "The encrypted message was malformed."
         case .noRecipientDevices:
             "The recipient has no published encryption devices."
+        case .storageUnavailable:
+            "Secure encryption state storage is unavailable."
         }
     }
 }

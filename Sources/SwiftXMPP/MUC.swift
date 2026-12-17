@@ -26,7 +26,7 @@ public struct RoomBookmark: Equatable, Identifiable, Sendable {
     public var id: String { jid }
 
     public init(jid: String, name: String? = nil, nick: String? = nil, autoJoin: Bool = true, password: String? = nil) {
-        self.jid = jid
+        self.jid = JID(jid)?.bare ?? jid
         self.name = name
         self.nick = nick
         self.autoJoin = autoJoin
@@ -44,6 +44,7 @@ public struct RoomMessage: Identifiable, Equatable, Sendable {
     public let timestamp: Date
     public let isDelayed: Bool
     public let stanzaID: String?
+    public let originID: String?
 
     public init(
         id: String,
@@ -53,48 +54,59 @@ public struct RoomMessage: Identifiable, Equatable, Sendable {
         subject: String? = nil,
         timestamp: Date,
         isDelayed: Bool = false,
-        stanzaID: String? = nil
+        stanzaID: String? = nil,
+        originID: String? = nil
     ) {
         self.id = id
-        self.roomJID = roomJID
+        self.roomJID = JID(roomJID)?.bare ?? roomJID
         self.senderNick = senderNick
         self.body = body
         self.subject = subject
         self.timestamp = timestamp
         self.isDelayed = isDelayed
         self.stanzaID = stanzaID
+        self.originID = originID
     }
 
     init?(from stanza: Stanza) {
         guard stanza.type == "groupchat" else { return nil }
         let rawFrom = stanza.from ?? ""
         guard !rawFrom.isEmpty else { return nil }
-        let room: String
+        let rawRoom: String
         let nick: String
         if let slash = rawFrom.firstIndex(of: "/") {
-            room = String(rawFrom[..<slash])
+            rawRoom = String(rawFrom[..<slash])
             nick = String(rawFrom[rawFrom.index(after: slash)...])
         } else {
-            room = rawFrom
+            rawRoom = rawFrom
             nick = ""
         }
+        guard let room = JID(rawRoom)?.bare else { return nil }
+
         let bodyText = stanza.childText("body") ?? ""
-        let subjectText = stanza.childText("subject")
+        // XEP-0045 §7.2.16: a room subject change contains <subject/> and NO <body/>.
+        // Messages carrying both <body> and <subject> are ordinary messages, not topic updates.
+        let subjectText = bodyText.isEmpty ? stanza.childText("subject") : nil
         guard !bodyText.isEmpty || subjectText != nil else { return nil }
 
         let archiveID = stanza.childrenNamed("stanza-id", xmlns: "urn:xmpp:sid:0")
-            .first(where: { $0["by"] == room })?["id"]
-        let cleanStanzaID = archiveID?.isEmpty == false ? archiveID : nil
-        let cleanWireID = stanza.id?.isEmpty == false ? stanza.id : nil
-        let cleanOriginID = stanza.child("origin-id", xmlns: "urn:xmpp:sid:0")?["id"]
-        let nonEmptyOrigin = cleanOriginID?.isEmpty == false ? cleanOriginID : nil
+            .first(where: {
+                guard let by = $0["by"], JID(by)?.bare == room, let id = $0["id"] else { return false }
+                return !id.isEmpty
+            })?["id"]
+        let rawWireID = stanza.id
+        let cleanWireID = (rawWireID?.isEmpty == false) ? rawWireID : nil
+        let rawOriginID = stanza.child("origin-id", xmlns: "urn:xmpp:sid:0")?["id"]
+        let cleanOriginID = (rawOriginID?.isEmpty == false) ? rawOriginID : nil
 
         self.roomJID = room
         self.senderNick = nick
         self.body = bodyText
         self.subject = subjectText
-        self.stanzaID = cleanStanzaID
-        self.id = cleanWireID ?? nonEmptyOrigin ?? cleanStanzaID ?? UUID().uuidString
+        self.stanzaID = archiveID
+        self.originID = cleanOriginID
+        // Prefer room-assigned stanza-id over sender-controlled id to prevent occupant ID collisions.
+        self.id = archiveID ?? cleanWireID ?? cleanOriginID ?? UUID().uuidString
 
         if let stamp = stanza.child("delay")?["stamp"], let parsed = Message.parseISO8601(stamp) {
             self.timestamp = parsed
@@ -124,7 +136,7 @@ public struct RoomPresence: Equatable, Sendable {
         role: String? = nil,
         isSelf: Bool = false
     ) {
-        self.roomJID = roomJID
+        self.roomJID = JID(roomJID)?.bare ?? roomJID
         self.nick = nick
         self.availability = availability
         self.affiliation = affiliation
@@ -133,12 +145,13 @@ public struct RoomPresence: Equatable, Sendable {
     }
 
     init?(from stanza: Stanza) {
-        guard let mucUser = stanza.child("x", xmlns: "http://jabber.org/protocol/muc#user") else { return nil }
+        guard stanza.type != "error", stanza.type != "probe",
+              let mucUser = stanza.child("x", xmlns: "http://jabber.org/protocol/muc#user") else { return nil }
         let rawFrom = stanza.from ?? ""
         guard let slash = rawFrom.firstIndex(of: "/") else { return nil }
-        let room = String(rawFrom[..<slash])
+        let rawRoom = String(rawFrom[..<slash])
         let nick = String(rawFrom[rawFrom.index(after: slash)...])
-        guard !room.isEmpty, !nick.isEmpty else { return nil }
+        guard let room = JID(rawRoom)?.bare, !nick.isEmpty else { return nil }
 
         self.roomJID = room
         self.nick = nick
@@ -160,27 +173,38 @@ extension XMPPSession {
         static let mucUser = "http://jabber.org/protocol/muc#user"
         static let bookmarks = "urn:xmpp:bookmarks:1"
         static let pubsub = "http://jabber.org/protocol/pubsub"
+        static let publishOptions = "http://jabber.org/protocol/pubsub#publish-options"
+    }
+
+    static func canonicalBareRoomJID(_ raw: String) -> String? {
+        let bare = raw.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        return JID(bare)?.bare
     }
 
     /// XEP-0045 §7.2: Join a Multi-User Chat room with the requested nickname.
     public func joinRoom(_ roomJID: String, nickname: String, password: String? = nil, maxHistoryStanzas: Int? = 50) {
-        let stanza = Self.buildJoinRoomPresence(roomJID: roomJID, nickname: nickname, password: password, maxHistoryStanzas: maxHistoryStanzas)
+        guard let stanza = Self.buildJoinRoomPresence(roomJID: roomJID, nickname: nickname, password: password, maxHistoryStanzas: maxHistoryStanzas),
+              let bare = Self.canonicalBareRoomJID(roomJID) else { return }
+        joinedRooms.insert(bare)
         sendCounted(stanza)
         requestAcknowledgement()
     }
 
     /// XEP-0045 §7.14: Leave a Multi-User Chat room.
     public func leaveRoom(_ roomJID: String, nickname: String) {
-        let bare = roomJID.split(separator: "/", maxSplits: 1).first.map(String.init) ?? roomJID
-        sendCounted(Stanza("presence", ["to": "\(bare)/\(nickname)", "type": "unavailable"]))
+        let cleanNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let bare = Self.canonicalBareRoomJID(roomJID), !cleanNick.isEmpty else { return }
+        joinedRooms.remove(bare)
+        sendCounted(Stanza("presence", ["to": "\(bare)/\(cleanNick)", "type": "unavailable"]))
         requestAcknowledgement()
     }
 
-    /// XEP-0045 §7.4: Send a message to a Multi-User Chat room. Returns the generated stanza ID.
+    /// XEP-0045 §7.4: Send a message to a Multi-User Chat room. Returns the generated stanza ID, or nil if invalid/empty.
     @discardableResult
-    public func sendRoomMessage(_ body: String, to roomJID: String) -> String {
+    public func sendRoomMessage(_ body: String, to roomJID: String) -> String? {
+        guard let bare = Self.canonicalBareRoomJID(roomJID),
+              !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let id = UUID().uuidString
-        let bare = roomJID.split(separator: "/", maxSplits: 1).first.map(String.init) ?? roomJID
         let stanza = Stanza("message", ["to": bare, "type": "groupchat", "id": id], children: [
             Stanza("body", text: body),
             Stanza("origin-id", ["xmlns": "urn:xmpp:sid:0", "id": id]),
@@ -197,16 +221,21 @@ extension XMPPSession {
         return Self.parseBookmarks(reply)
     }
 
-    /// XEP-0402: Save or update a MUC bookmark in PEP.
+    /// XEP-0402: Save or update a MUC bookmark in PEP with private `whitelist` access and multi-item persistence.
     public func saveBookmark(_ bookmark: RoomBookmark) async throws {
-        let pubsub = Self.buildSaveBookmarkPubSub(bookmark)
+        guard let pubsub = Self.buildSaveBookmarkPubSub(bookmark) else {
+            throw Failure.unexpected("invalid room JID")
+        }
         _ = try await sendIQ(type: "set", child: pubsub)
     }
 
     /// XEP-0402: Retract a MUC bookmark from PEP.
     public func removeBookmark(roomJID: String) async throws {
+        guard let bare = Self.canonicalBareRoomJID(roomJID) else {
+            throw Failure.unexpected("invalid room JID")
+        }
         let retract = Stanza("retract", ["node": MUCNS.bookmarks, "notify": "true"], children: [
-            Stanza("item", ["id": roomJID]),
+            Stanza("item", ["id": bare]),
         ])
         _ = try await sendIQ(type: "set", child: Stanza("pubsub", ["xmlns": MUCNS.pubsub], children: [retract]))
     }
@@ -216,8 +245,9 @@ extension XMPPSession {
         nickname: String,
         password: String? = nil,
         maxHistoryStanzas: Int? = 50
-    ) -> Stanza {
-        let bare = roomJID.split(separator: "/", maxSplits: 1).first.map(String.init) ?? roomJID
+    ) -> Stanza? {
+        let cleanNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let bare = canonicalBareRoomJID(roomJID), !cleanNick.isEmpty else { return nil }
         var xChildren: [Stanza] = []
         if let password, !password.isEmpty {
             xChildren.append(Stanza("password", text: password))
@@ -225,12 +255,16 @@ extension XMPPSession {
         if let maxHistoryStanzas {
             xChildren.append(Stanza("history", ["maxstanzas": String(max(0, maxHistoryStanzas))]))
         }
-        return Stanza("presence", ["to": "\(bare)/\(nickname)"], children: [
+        return Stanza("presence", ["to": "\(bare)/\(cleanNick)"], children: [
             Stanza("x", ["xmlns": MUCNS.muc], children: xChildren),
         ])
     }
 
-    static func buildSaveBookmarkPubSub(_ bookmark: RoomBookmark) -> Stanza {
+    /// XEP-0402 §4.1 & §7: Publish bookmark with mandatory `<publish-options>` enforcing
+    /// `pubsub#access_model = whitelist` (never exposing private rooms/passwords to contacts),
+    /// `pubsub#persist_items = true`, and `pubsub#max_items = max`.
+    static func buildSaveBookmarkPubSub(_ bookmark: RoomBookmark) -> Stanza? {
+        guard let bare = canonicalBareRoomJID(bookmark.jid) else { return nil }
         var confAttrs: [String: String] = [
             "xmlns": MUCNS.bookmarks,
             "autojoin": bookmark.autoJoin ? "true" : "false",
@@ -241,23 +275,31 @@ extension XMPPSession {
         if let password = bookmark.password, !password.isEmpty { confChildren.append(Stanza("password", text: password)) }
         let conference = Stanza("conference", confAttrs, children: confChildren)
         let publish = Stanza("publish", ["node": MUCNS.bookmarks], children: [
-            Stanza("item", ["id": bookmark.jid], children: [conference]),
+            Stanza("item", ["id": bare], children: [conference]),
         ])
-        return Stanza("pubsub", ["xmlns": MUCNS.pubsub], children: [publish])
+        let optionsForm = Stanza("x", ["xmlns": "jabber:x:data", "type": "submit"], children: [
+            Stanza("field", ["var": "FORM_TYPE", "type": "hidden"], children: [Stanza("value", text: MUCNS.publishOptions)]),
+            Stanza("field", ["var": "pubsub#persist_items"], children: [Stanza("value", text: "true")]),
+            Stanza("field", ["var": "pubsub#max_items"], children: [Stanza("value", text: "max")]),
+            Stanza("field", ["var": "pubsub#access_model"], children: [Stanza("value", text: "whitelist")]),
+        ])
+        let publishOptions = Stanza("publish-options", children: [optionsForm])
+        return Stanza("pubsub", ["xmlns": MUCNS.pubsub], children: [publish, publishOptions])
     }
 
     static func parseBookmarks(_ iq: Stanza) -> [RoomBookmark] {
         guard let pubsub = iq.child("pubsub", xmlns: MUCNS.pubsub),
-              let items = pubsub.child("items") else { return [] }
+              let items = pubsub.child("items"),
+              items["node"] == MUCNS.bookmarks else { return [] }
         return items.childrenNamed("item").compactMap { item in
-            guard let jid = item["id"], !jid.isEmpty,
+            guard let rawJID = item["id"], let bare = canonicalBareRoomJID(rawJID),
                   let conf = item.child("conference", xmlns: MUCNS.bookmarks) else { return nil }
             let autoJoin = conf["autojoin"] == "true" || conf["autojoin"] == "1"
             let name = conf["name"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             let nick = conf.childText("nick")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let password = conf.childText("password")
             return RoomBookmark(
-                jid: jid,
+                jid: bare,
                 name: name?.isEmpty == false ? name : nil,
                 nick: nick?.isEmpty == false ? nick : nil,
                 autoJoin: autoJoin,
