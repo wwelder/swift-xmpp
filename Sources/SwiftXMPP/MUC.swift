@@ -84,9 +84,9 @@ public struct RoomMessage: Identifiable, Equatable, Sendable {
         guard let room = JID(rawRoom)?.bare else { return nil }
 
         let bodyText = stanza.childText("body") ?? ""
-        // XEP-0045 §7.2.16: a room subject change contains <subject/> and NO <body/>.
-        // Messages carrying both <body> and <subject> are ordinary messages, not topic updates.
-        let subjectText = bodyText.isEmpty ? stanza.childText("subject") : nil
+        // XEP-0045 §7.2.16: a room subject change contains <subject/> and NO <body/> element.
+        // Messages carrying both <body> (even empty <body/>) and <subject> are not topic updates.
+        let subjectText = stanza.child("body") == nil ? stanza.childText("subject") : nil
         guard !bodyText.isEmpty || subjectText != nil else { return nil }
 
         let archiveID = stanza.childrenNamed("stanza-id", xmlns: "urn:xmpp:sid:0")
@@ -281,6 +281,7 @@ extension XMPPSession {
             Stanza("field", ["var": "FORM_TYPE", "type": "hidden"], children: [Stanza("value", text: MUCNS.publishOptions)]),
             Stanza("field", ["var": "pubsub#persist_items"], children: [Stanza("value", text: "true")]),
             Stanza("field", ["var": "pubsub#max_items"], children: [Stanza("value", text: "max")]),
+            Stanza("field", ["var": "pubsub#send_last_published_item"], children: [Stanza("value", text: "never")]),
             Stanza("field", ["var": "pubsub#access_model"], children: [Stanza("value", text: "whitelist")]),
         ])
         let publishOptions = Stanza("publish-options", children: [optionsForm])

@@ -832,7 +832,7 @@ public actor XMPPSession {
     private var omemoStateWriter: SerializedOMEMOStateWriter?
     private var isPreparingOMEMO = false
     private var prepareOMEMOWaiters: [CheckedContinuation<Void, Error>] = []
-    private var encryptedQueue: [(element: Stanza, bareFrom: String)] = []
+    private var encryptedQueue: [(element: Stanza, sender: String, counterpart: String, isOutgoing: Bool)] = []
     private var processingEncryptedQueue = false
     var joinedRooms: Set<String> = []
 
@@ -982,8 +982,27 @@ public actor XMPPSession {
         )
     }
 
-    private func enqueueEncryptedMessage(_ element: Stanza, from bareFrom: String) {
-        encryptedQueue.append((element, bareFrom))
+    static func encryptedMessageRouting(
+        _ element: Stanza,
+        ourBareJID: String
+    ) -> (sender: String, counterpart: String, isOutgoing: Bool) {
+        let rawFrom = element.from ?? ""
+        let bareFrom = rawFrom.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawFrom
+        let canonicalFrom = JID(bareFrom)?.bare ?? bareFrom.lowercased()
+
+        let rawTo = element.to ?? ""
+        let bareTo = rawTo.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawTo
+        let canonicalTo = JID(bareTo)?.bare ?? bareTo.lowercased()
+
+        let canonicalOur = JID(ourBareJID)?.bare ?? ourBareJID.lowercased()
+        let isOutgoing = !canonicalOur.isEmpty && canonicalFrom == canonicalOur
+        let counterpart = isOutgoing ? canonicalTo : canonicalFrom
+        return (sender: canonicalFrom, counterpart: counterpart, isOutgoing: isOutgoing)
+    }
+
+    private func enqueueEncryptedMessage(_ element: Stanza) {
+        let routing = Self.encryptedMessageRouting(element, ourBareJID: ourBareJID)
+        encryptedQueue.append((element, routing.sender, routing.counterpart, routing.isOutgoing))
         guard !processingEncryptedQueue, !isPreparingOMEMO else { return }
         processingEncryptedQueue = true
         Task { await drainEncryptedQueue() }
@@ -992,17 +1011,26 @@ public actor XMPPSession {
     private func drainEncryptedQueue() async {
         while !encryptedQueue.isEmpty {
             let next = encryptedQueue.removeFirst()
-            await handleEncryptedMessage(next.element, from: next.bareFrom)
+            await handleEncryptedMessage(
+                next.element,
+                sender: next.sender,
+                counterpart: next.counterpart,
+                isOutgoing: next.isOutgoing
+            )
         }
         processingEncryptedQueue = false
     }
 
-    private func handleEncryptedMessage(_ element: Stanza, from bareFrom: String) async {
+    private func handleEncryptedMessage(
+        _ element: Stanza,
+        sender: String,
+        counterpart: String,
+        isOutgoing: Bool
+    ) async {
         guard let omemo,
               let encryptedElement = element.child("encrypted", xmlns: Namespace.omemo),
               let encrypted = EncryptedElement.parse(encryptedElement)
         else { return }
-        let canonicalFrom = JID(bareFrom)?.bare ?? bareFrom.lowercased()
         let replyTo = element.child("reply", xmlns: Namespace.replies)?["id"]
         let cleanReply = replyTo?.isEmpty == false ? replyTo : nil
         let msgTimestamp: Date
@@ -1012,7 +1040,7 @@ public actor XMPPSession {
             msgTimestamp = Date()
         }
         do {
-            let plaintext = try await omemo.decrypt(encrypted, from: canonicalFrom)
+            let plaintext = try await omemo.decrypt(encrypted, from: sender)
             let replenished = await omemo.replenishPreKeysIfNeeded()
             // Persist state (including any newly generated OPKs) BEFORE publishing to PEP.
             do {
@@ -1026,9 +1054,9 @@ public actor XMPPSession {
             guard let plaintext else { return } // key-transport
             emit(.message(Message(
                 id: element.id?.isEmpty == false ? element.id! : UUID().uuidString,
-                counterpart: canonicalFrom,
+                counterpart: counterpart,
                 body: String(decoding: plaintext, as: UTF8.self),
-                isOutgoing: false,
+                isOutgoing: isOutgoing,
                 timestamp: msgTimestamp,
                 replyToID: cleanReply,
                 isEncrypted: true
@@ -1036,9 +1064,9 @@ public actor XMPPSession {
         } catch {
             emit(.message(Message(
                 id: element.id?.isEmpty == false ? element.id! : UUID().uuidString,
-                counterpart: canonicalFrom,
+                counterpart: counterpart,
                 body: "[could not decrypt this OMEMO message]",
-                isOutgoing: false,
+                isOutgoing: isOutgoing,
                 timestamp: msgTimestamp,
                 replyToID: nil,
                 isEncrypted: false
@@ -1662,7 +1690,7 @@ public actor XMPPSession {
                 return
             }
             if effective.child("encrypted", xmlns: Namespace.omemo) != nil {
-                enqueueEncryptedMessage(effective, from: canonicalFrom)
+                enqueueEncryptedMessage(effective)
                 return
             }
             if let retraction = Self.parseRetraction(effective, ourBareJID: ourBareJID) {

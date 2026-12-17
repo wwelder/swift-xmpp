@@ -218,6 +218,13 @@ final class MUCOmemoPersistenceTests: XCTestCase {
         XCTAssertEqual(roomMsg?.originID, "orig-1")
         XCTAssertEqual(roomMsg?.isDelayed, true)
 
+        // Empty <body/> + <subject> is also NOT a room subject change (XEP-0045 §7.2.16).
+        let emptyBodySubject = Stanza("message", ["type": "groupchat", "from": "dev@conference.example.org/mallory"], children: [
+            Stanza("body"),
+            Stanza("subject", text: "Spoofed via empty body"),
+        ])
+        XCTAssertNil(RoomMessage(from: emptyBodySubject))
+
         // Pure subject change (no <body>) is accepted.
         let topicChange = Stanza("message", ["type": "groupchat", "from": "dev@conference.example.org/mod"], children: [
             Stanza("subject", text: "Welcome!"),
@@ -258,6 +265,7 @@ final class MUCOmemoPersistenceTests: XCTestCase {
         XCTAssertEqual(optionValues["pubsub#access_model"], "whitelist")
         XCTAssertEqual(optionValues["pubsub#persist_items"], "true")
         XCTAssertEqual(optionValues["pubsub#max_items"], "max")
+        XCTAssertEqual(optionValues["pubsub#send_last_published_item"], "never")
 
         let items = Stanza("items", ["node": "urn:xmpp:bookmarks:1"], children: [
             pubsub.child("publish")!.child("item")!,
@@ -297,5 +305,29 @@ final class MUCOmemoPersistenceTests: XCTestCase {
         XCTAssertNil(msg?.replyToID)
         XCTAssertNil(msg?.replacesID)
         XCTAssertEqual(msg?.isEncrypted, false)
+    }
+
+    func testOutgoingOMEMOCarbonRoutesToRecipientAsOutgoing() {
+        let innerSent = Stanza("message", ["type": "chat", "from": "Alice@Example.ORG/laptop", "to": "Bob@Example.ORG/phone", "id": "c1"], children: [
+            Stanza("encrypted", ["xmlns": "eu.siacs.conversations.axolotl"]),
+        ])
+        let carbon = Stanza("message", ["from": "alice@example.org", "to": "alice@example.org/mobile"], children: [
+            Stanza("sent", ["xmlns": "urn:xmpp:carbons:2"], children: [
+                Stanza("forwarded", ["xmlns": "urn:xmpp:forward:0"], children: [innerSent]),
+            ]),
+        ])
+        let unwrapped = XMPPSession.unwrapCarbon(carbon, ourBareJID: "alice@example.org")!
+        let sentRouting = XMPPSession.encryptedMessageRouting(unwrapped, ourBareJID: "alice@example.org")
+        XCTAssertEqual(sentRouting.sender, "alice@example.org")
+        XCTAssertEqual(sentRouting.counterpart, "bob@example.org")
+        XCTAssertTrue(sentRouting.isOutgoing)
+
+        let incoming = Stanza("message", ["type": "chat", "from": "Bob@Example.ORG/phone", "to": "alice@example.org/mobile", "id": "c2"], children: [
+            Stanza("encrypted", ["xmlns": "eu.siacs.conversations.axolotl"]),
+        ])
+        let recvRouting = XMPPSession.encryptedMessageRouting(incoming, ourBareJID: "alice@example.org")
+        XCTAssertEqual(recvRouting.sender, "bob@example.org")
+        XCTAssertEqual(recvRouting.counterpart, "bob@example.org")
+        XCTAssertFalse(recvRouting.isOutgoing)
     }
 }
