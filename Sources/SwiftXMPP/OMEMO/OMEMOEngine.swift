@@ -180,25 +180,52 @@ public actor OMEMOEngine {
         try await encryptAndPersist(plaintext, for: jid, persist: nil)
     }
 
-    /// Atomically encrypt for all recipient devices and invoke `persist` with the
+    /// Atomically encrypt for all reachable recipient devices (and optionally our own
+    /// sibling devices for multi-device sent carbons), then invoke `persist` with the
     /// resulting snapshot BEFORE committing the advanced ratchets into memory.
+    /// Tolerates individual stale/missing device bundles as long as at least one
+    /// recipient device succeeds; throws `noRecipientDevices` if none can be encrypted to.
     /// If `persist` throws, no ratchet state is mutated and the error is rethrown.
     public func encryptAndPersist(
         _ plaintext: Data,
         for jid: String,
+        ownJID: String? = nil,
+        allowPartialDevices: Bool = false,
         persist: ((UInt64, Data) throws -> Void)?
     ) async throws -> EncryptedElement.Message {
         guard let source = bundleSource else { throw OMEMOError.malformedMessage }
         let canonicalJID = JID(jid)?.bare ?? jid.lowercased()
-        let devices = try await source.deviceIDs(for: canonicalJID)
-        guard !devices.isEmpty else { throw OMEMOError.noRecipientDevices }
+        let recipientDevices = try await source.deviceIDs(for: canonicalJID)
+        guard !recipientDevices.isEmpty else { throw OMEMOError.noRecipientDevices }
+
+        let canonicalOwn = ownJID.map { JID($0)?.bare ?? $0.lowercased() }
+        var ownSiblingDevices: [UInt32] = []
+        if let canonicalOwn, canonicalOwn != canonicalJID, !canonicalOwn.isEmpty {
+            ownSiblingDevices = ((try? await source.deviceIDs(for: canonicalOwn)) ?? [])
+                .filter { $0 != self.deviceID }
+        }
 
         // Phase 1 (async): fetch all missing bundles without mutating any session.
-        var fetchedBundles: [UInt32: OMEMOBundle] = [:]
-        for device in devices {
+        var fetchedBundles: [String: OMEMOBundle] = [:]
+        for device in recipientDevices {
             let sessionKey = "\(canonicalJID)/\(device)"
             if sessions[sessionKey] == nil {
-                fetchedBundles[device] = try await source.bundle(for: canonicalJID, deviceID: device)
+                if allowPartialDevices {
+                    if let bundle = try? await source.bundle(for: canonicalJID, deviceID: device) {
+                        fetchedBundles[sessionKey] = bundle
+                    }
+                } else {
+                    fetchedBundles[sessionKey] = try await source.bundle(for: canonicalJID, deviceID: device)
+                }
+            }
+        }
+        if let canonicalOwn {
+            for device in ownSiblingDevices {
+                let sessionKey = "\(canonicalOwn)/\(device)"
+                if sessions[sessionKey] == nil,
+                   let bundle = try? await source.bundle(for: canonicalOwn, deviceID: device) {
+                    fetchedBundles[sessionKey] = bundle
+                }
             }
         }
 
@@ -208,25 +235,29 @@ public actor OMEMOEngine {
         let (payload, iv, keyAndTag) = try EncryptedElement.encryptBody(plaintext)
         var stagedSessions = sessions
         var keys: [EncryptedElement.Key] = []
+        var recipientKeyCount = 0
 
-        for device in devices {
-            let sessionKey = "\(canonicalJID)/\(device)"
+        func encryptForTarget(jid targetJID: String, device: UInt32, strict: Bool) throws -> Bool {
+            let sessionKey = "\(targetJID)/\(device)"
             var isPreKey = false
             var preKeyContext: PreKeyContext?
+            var localRatchet: DoubleRatchet
 
-            if stagedSessions[sessionKey] == nil {
-                guard let bundle = fetchedBundles[device] else {
-                    throw OMEMOError.malformedMessage
-                }
+            if let existing = stagedSessions[sessionKey] {
+                localRatchet = existing
+            } else if let bundle = fetchedBundles[sessionKey] {
+                // Always propagate cryptographic trust failures (e.g. untrustedSignedPreKey).
                 let (newRatchet, ctx) = try makeOutgoingSession(with: bundle)
-                stagedSessions[sessionKey] = newRatchet
+                localRatchet = newRatchet
                 preKeyContext = ctx
                 isPreKey = true
+            } else {
+                if strict { throw OMEMOError.malformedMessage }
+                return false
             }
 
-            var ratchet = stagedSessions[sessionKey]!
-            let encrypted = try ratchet.encrypt(keyAndTag)
-            stagedSessions[sessionKey] = ratchet
+            let encrypted = try localRatchet.encrypt(keyAndTag)
+            stagedSessions[sessionKey] = localRatchet
 
             let blob: Data
             if isPreKey, let ctx = preKeyContext {
@@ -242,9 +273,21 @@ public actor OMEMOEngine {
                 blob = encrypted.ciphertext
             }
             keys.append(.init(deviceID: device, data: blob, isPreKey: isPreKey))
+            return true
         }
 
-        guard !keys.isEmpty else { throw OMEMOError.noRecipientDevices }
+        for device in recipientDevices {
+            if try encryptForTarget(jid: canonicalJID, device: device, strict: !allowPartialDevices) {
+                recipientKeyCount += 1
+            }
+        }
+        guard recipientKeyCount > 0 else { throw OMEMOError.noRecipientDevices }
+
+        if let canonicalOwn {
+            for device in ownSiblingDevices {
+                _ = try? encryptForTarget(jid: canonicalOwn, device: device, strict: false)
+            }
+        }
 
         let nextRevision = stateRevision + 1
         if let persist {
@@ -341,10 +384,22 @@ public actor OMEMOEngine {
 
     private func decryptIncomingPreKeySession(
         preKeyData: Data
-    ) throws -> (plaintext: Data, ratchet: DoubleRatchet, consumedPreKeyID: UInt32) {
+    ) throws -> (plaintext: Data, ratchet: DoubleRatchet, consumedPreKeyID: UInt32?) {
         let preKey = try PreKeySignalMessage.parse(preKeyData)
-        guard let preKeyId = preKey.preKeyId, let otk = oneTimePreKeys[preKeyId] else {
-            throw OMEMOError.malformedMessage
+        let otk: Curve25519.KeyAgreement.PrivateKey?
+        let consumedID: UInt32?
+        if let preKeyId = preKey.preKeyId {
+            // When the sender referenced a specific one-time prekey, require it to still exist
+            // (prevents replay of already-consumed OPKs).
+            guard let found = oneTimePreKeys[preKeyId] else {
+                throw OMEMOError.malformedMessage
+            }
+            otk = found
+            consumedID = preKeyId
+        } else {
+            // X3DH §3.3 3-DH fallback when the bundle had no one-time prekeys left.
+            otk = nil
+            consumedID = nil
         }
         let secret = try X3DH.respond(
             ourIdentity: identity,
@@ -363,7 +418,7 @@ public actor OMEMOEngine {
                 ciphertext: preKey.message
             )
         )
-        return (plaintext, ratchet, preKeyId)
+        return (plaintext, ratchet, consumedID)
     }
 
     private struct PreKeyContext {

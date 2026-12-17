@@ -46,6 +46,7 @@ public actor XMPPSession {
         static let receipts = "urn:xmpp:receipts"
         static let chatMarkers = "urn:xmpp:chat-markers:0"
         static let replies = "urn:xmpp:reply:0"
+        static let spoiler = "urn:xmpp:spoiler:0"
         static let reactions = "urn:xmpp:reactions:0"
         static let messageCorrect = "urn:xmpp:message-correct:0"
         static let retract = "urn:xmpp:message-retract:1"
@@ -962,13 +963,19 @@ public actor XMPPSession {
         to jid: String,
         replyTo: String? = nil,
         replyToAuthor: String? = nil,
+        threadID: String? = nil,
         plaintextFallback: Bool = false
     ) async throws -> Message {
         guard let omemo else { throw OMEMOError.malformedMessage }
         let canonicalJID = JID(jid)?.bare ?? jid.lowercased()
         let writer = omemoStateWriter
-        // Atomically encrypt and durably persist state BEFORE transmitting on the wire.
-        let encrypted = try await omemo.encryptAndPersist(Data(body.utf8), for: canonicalJID) { rev, data in
+        // Atomically encrypt (to recipient + own sibling devices) and durably persist state BEFORE transmitting.
+        let encrypted = try await omemo.encryptAndPersist(
+            Data(body.utf8),
+            for: canonicalJID,
+            ownJID: ourBareJID.isEmpty ? nil : ourBareJID,
+            allowPartialDevices: true
+        ) { rev, data in
             try writer?.write(revision: rev, data: data)
         }
         let id = UUID().uuidString
@@ -984,6 +991,10 @@ public actor XMPPSession {
             if let replyToAuthor, !replyToAuthor.isEmpty { replyAttrs["to"] = replyToAuthor }
             children.append(Stanza("reply", replyAttrs))
         }
+        let cleanThread = threadID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cleanThread, !cleanThread.isEmpty {
+            children.append(Stanza("thread", text: cleanThread))
+        }
         // EME (XEP-0380): tell a receiving client what it failed to decrypt.
         children.append(Stanza("encryption", ["xmlns": "urn:xmpp:eme:0", "namespace": Namespace.omemo]))
         sendCounted(Stanza("message", ["to": canonicalJID, "type": "chat", "id": id, "from": ourBareJID], children: children))
@@ -996,7 +1007,8 @@ public actor XMPPSession {
             timestamp: Date(),
             originID: id,
             replyToID: replyTo?.isEmpty == false ? replyTo : nil,
-            isEncrypted: true
+            isEncrypted: true,
+            threadID: cleanThread?.isEmpty == false ? cleanThread : nil
         )
     }
 
@@ -1053,6 +1065,8 @@ public actor XMPPSession {
         else { return }
         let replyTo = element.child("reply", xmlns: Namespace.replies)?["id"]
         let cleanReply = replyTo?.isEmpty == false ? replyTo : nil
+        let rawThread = element.childText("thread")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanThread = rawThread?.isEmpty == false ? rawThread : nil
         let rawOrigin = element.child("origin-id", xmlns: Namespace.stanzaID)?["id"]
         let cleanOrigin = rawOrigin?.isEmpty == false ? rawOrigin : nil
         let ownArchiveStanzaID = element.childrenNamed("stanza-id", xmlns: Namespace.stanzaID)
@@ -1086,7 +1100,8 @@ public actor XMPPSession {
                 originID: cleanOrigin,
                 stanzaID: ownArchiveStanzaID,
                 replyToID: cleanReply,
-                isEncrypted: true
+                isEncrypted: true,
+                threadID: cleanThread
             )))
         } catch {
             emit(.message(Message(
@@ -1098,7 +1113,8 @@ public actor XMPPSession {
                 originID: cleanOrigin,
                 stanzaID: ownArchiveStanzaID,
                 replyToID: nil,
-                isEncrypted: false
+                isEncrypted: false,
+                threadID: cleanThread
             )))
         }
     }
@@ -1194,7 +1210,10 @@ public actor XMPPSession {
         replyToAuthor: String? = nil,
         replacing: String? = nil,
         oobURL: String? = nil,
-        requestReceipt: Bool = false
+        requestReceipt: Bool = false,
+        threadID: String? = nil,
+        isSpoiler: Bool = false,
+        spoilerHint: String? = nil
     ) -> Message? {
         let effectiveBody = body.isEmpty ? (oobURL ?? "") : body
         guard !effectiveBody.isEmpty else { return nil }
@@ -1212,6 +1231,13 @@ public actor XMPPSession {
         }
         if let oobURL, !oobURL.isEmpty {
             children.append(Stanza("x", ["xmlns": Namespace.oob], children: [Stanza("url", text: oobURL)]))
+        }
+        if let cleanThread = threadID?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanThread.isEmpty {
+            children.append(Stanza("thread", text: cleanThread))
+        }
+        if isSpoiler {
+            let cleanHint = spoilerHint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            children.append(Stanza("spoiler", ["xmlns": Namespace.spoiler], text: cleanHint))
         }
         if requestReceipt {
             children.append(Stanza("request", ["xmlns": Namespace.receipts]))
