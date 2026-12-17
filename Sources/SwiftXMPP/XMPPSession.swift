@@ -188,6 +188,7 @@ public actor XMPPSession {
         case retraction(RetractionEvent)
         case roomMessage(RoomMessage)
         case roomPresence(RoomPresence)
+        case roomError(RoomError)
         /// The connection dropped and we are trying to get it back. Distinct
         /// from `disconnected`, because a spinner and a login screen are very
         /// different answers to the same event.
@@ -595,6 +596,12 @@ public actor XMPPSession {
 
     public func disconnect() {
         deliberatelyClosed = true
+        omemoStateWriter?.invalidate()
+        encryptedDrainTask?.cancel()
+        encryptedDrainTask = nil
+        encryptedQueue.removeAll()
+        processingEncryptedQueue = false
+        joinedRooms.removeAll()
         admission.reset()
         failAllWaiters(with: StreamTransport.Failure.closedByPeer)
         let unavailable = boundJID == nil ? "" : Stanza("presence", ["type": "unavailable"]).xml
@@ -808,17 +815,23 @@ public actor XMPPSession {
 
     // MARK: OMEMO
 
-    private final class SerializedOMEMOStateWriter: @unchecked Sendable {
+    final class SerializedOMEMOStateWriter: @unchecked Sendable {
         private let lock = NSLock()
         private let store: OMEMOKeyStore
         private var lastRevision: UInt64 = 0
+        private var invalidated = false
 
         init(store: OMEMOKeyStore) {
             self.store = store
         }
 
+        func invalidate() {
+            lock.withLock { invalidated = true }
+        }
+
         func write(revision: UInt64, data: Data) throws {
             try lock.withLock {
+                guard !invalidated else { throw OMEMOError.storageUnavailable }
                 guard revision >= lastRevision else { return }
                 try store.saveState(data)
                 lastRevision = revision
@@ -834,6 +847,7 @@ public actor XMPPSession {
     private var prepareOMEMOWaiters: [CheckedContinuation<Void, Error>] = []
     private var encryptedQueue: [(element: Stanza, sender: String, counterpart: String, isOutgoing: Bool)] = []
     private var processingEncryptedQueue = false
+    private var encryptedDrainTask: Task<Void, Never>?
     var joinedRooms: Set<String> = []
 
     /// Initialize the local OMEMO engine from `store` BEFORE sending initial `<presence/>`
@@ -878,7 +892,7 @@ public actor XMPPSession {
             for waiter in waiters { waiter.resume() }
             if !encryptedQueue.isEmpty, !processingEncryptedQueue {
                 processingEncryptedQueue = true
-                Task { await drainEncryptedQueue() }
+                encryptedDrainTask = Task { await drainEncryptedQueue() }
             }
         } catch {
             isPreparingOMEMO = false
@@ -958,7 +972,10 @@ public actor XMPPSession {
             try writer?.write(revision: rev, data: data)
         }
         let id = UUID().uuidString
-        var children: [Stanza] = [encrypted.element()]
+        var children: [Stanza] = [
+            encrypted.element(),
+            Stanza("origin-id", ["xmlns": Namespace.stanzaID, "id": id]),
+        ]
         if plaintextFallback {
             children.append(Stanza("body", text: "This message is OMEMO-encrypted."))
         }
@@ -977,6 +994,7 @@ public actor XMPPSession {
             body: body,
             isOutgoing: true,
             timestamp: Date(),
+            originID: id,
             replyToID: replyTo?.isEmpty == false ? replyTo : nil,
             isEncrypted: true
         )
@@ -1003,13 +1021,14 @@ public actor XMPPSession {
     private func enqueueEncryptedMessage(_ element: Stanza) {
         let routing = Self.encryptedMessageRouting(element, ourBareJID: ourBareJID)
         encryptedQueue.append((element, routing.sender, routing.counterpart, routing.isOutgoing))
-        guard !processingEncryptedQueue, !isPreparingOMEMO else { return }
+        guard !processingEncryptedQueue, !isPreparingOMEMO, omemo != nil else { return }
         processingEncryptedQueue = true
-        Task { await drainEncryptedQueue() }
+        encryptedDrainTask = Task { await drainEncryptedQueue() }
     }
 
     private func drainEncryptedQueue() async {
         while !encryptedQueue.isEmpty {
+            if Task.isCancelled || deliberatelyClosed { break }
             let next = encryptedQueue.removeFirst()
             await handleEncryptedMessage(
                 next.element,
@@ -1019,6 +1038,7 @@ public actor XMPPSession {
             )
         }
         processingEncryptedQueue = false
+        encryptedDrainTask = nil
     }
 
     private func handleEncryptedMessage(
@@ -1027,12 +1047,17 @@ public actor XMPPSession {
         counterpart: String,
         isOutgoing: Bool
     ) async {
-        guard let omemo,
+        guard !deliberatelyClosed, let omemo,
               let encryptedElement = element.child("encrypted", xmlns: Namespace.omemo),
               let encrypted = EncryptedElement.parse(encryptedElement)
         else { return }
         let replyTo = element.child("reply", xmlns: Namespace.replies)?["id"]
         let cleanReply = replyTo?.isEmpty == false ? replyTo : nil
+        let rawOrigin = element.child("origin-id", xmlns: Namespace.stanzaID)?["id"]
+        let cleanOrigin = rawOrigin?.isEmpty == false ? rawOrigin : nil
+        let ownArchiveStanzaID = element.childrenNamed("stanza-id", xmlns: Namespace.stanzaID)
+            .first(where: { $0["by"] == ourBareJID && !($0["id"] ?? "").isEmpty })?["id"]
+        let cleanID = (element.id?.isEmpty == false ? element.id : nil) ?? cleanOrigin ?? ownArchiveStanzaID ?? UUID().uuidString
         let msgTimestamp: Date
         if let stamp = element.child("delay")?["stamp"], let parsed = Message.parseISO8601(stamp) {
             msgTimestamp = parsed
@@ -1053,21 +1078,25 @@ public actor XMPPSession {
             }
             guard let plaintext else { return } // key-transport
             emit(.message(Message(
-                id: element.id?.isEmpty == false ? element.id! : UUID().uuidString,
+                id: cleanID,
                 counterpart: counterpart,
                 body: String(decoding: plaintext, as: UTF8.self),
                 isOutgoing: isOutgoing,
                 timestamp: msgTimestamp,
+                originID: cleanOrigin,
+                stanzaID: ownArchiveStanzaID,
                 replyToID: cleanReply,
                 isEncrypted: true
             )))
         } catch {
             emit(.message(Message(
-                id: element.id?.isEmpty == false ? element.id! : UUID().uuidString,
+                id: cleanID,
                 counterpart: counterpart,
                 body: "[could not decrypt this OMEMO message]",
                 isOutgoing: isOutgoing,
                 timestamp: msgTimestamp,
+                originID: cleanOrigin,
+                stanzaID: ownArchiveStanzaID,
                 replyToID: nil,
                 isEncrypted: false
             )))
@@ -1328,6 +1357,12 @@ public actor XMPPSession {
         guard let forwarded = result.child("forwarded", xmlns: Namespace.forward),
               let inner = forwarded.child("message"),
               inner.type != "error" else { return nil }
+        // Skip OMEMO / EME encrypted archive copies so MAM never injects plaintext fallback
+        // placeholders or races with live/offline OMEMO decryption.
+        if inner.child("encrypted", xmlns: Namespace.omemo) != nil
+            || inner.child("encryption", xmlns: "urn:xmpp:eme:0") != nil {
+            return nil
+        }
         if let retraction = parseRetraction(inner, ourBareJID: ourBareJID) {
             return (queryID, .retraction(retraction))
         }
@@ -1670,7 +1705,7 @@ public actor XMPPSession {
         case "message":
             guard element.type != "error" else { return }
             if element.type == "groupchat" {
-                if let roomMsg = RoomMessage(from: element) {
+                if let roomMsg = RoomMessage(from: element), joinedRooms.contains(roomMsg.roomJID) {
                     emit(.roomMessage(roomMsg))
                 }
                 return
@@ -1714,13 +1749,23 @@ public actor XMPPSession {
                 emit(.message(message))
             }
         case "presence":
-            // Subscription handshakes, errors, and probes are not contact availability.
+            // Subscription handshakes and probes are not contact availability.
             guard element.type != "subscribe", element.type != "subscribed",
                   element.type != "unsubscribe", element.type != "unsubscribed",
-                  element.type != "error", element.type != "probe" else { return }
+                  element.type != "probe" else { return }
+            if element.type == "error" {
+                if let roomErr = RoomError(from: element), joinedRooms.contains(roomErr.roomJID) {
+                    joinedRooms.remove(roomErr.roomJID)
+                    emit(.roomError(roomErr))
+                }
+                return
+            }
             if let roomPresence = RoomPresence(from: element) {
                 // Only emit roomPresence for rooms we actually joined (prevents 1-to-1 spoofing).
                 if joinedRooms.contains(roomPresence.roomJID) {
+                    if roomPresence.isSelf && roomPresence.availability == .offline {
+                        joinedRooms.remove(roomPresence.roomJID)
+                    }
                     emit(.roomPresence(roomPresence))
                 }
                 return
