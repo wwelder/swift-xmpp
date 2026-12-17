@@ -241,6 +241,8 @@ public struct Message: Identifiable, Equatable, Sendable {
     public let requestsReceipt: Bool
     /// True when the sender included an XEP-0333 `<markable xmlns="urn:xmpp:chat-markers:0"/>`.
     public let isMarkable: Bool
+    /// True when this message was sent or decrypted with OMEMO end-to-end encryption.
+    public let isEncrypted: Bool
 
     public init(
         id: String,
@@ -255,7 +257,8 @@ public struct Message: Identifiable, Equatable, Sendable {
         replacesID: String? = nil,
         oobURLs: [String] = [],
         requestsReceipt: Bool = false,
-        isMarkable: Bool = false
+        isMarkable: Bool = false,
+        isEncrypted: Bool = false
     ) {
         self.id = id
         self.counterpart = counterpart
@@ -270,6 +273,7 @@ public struct Message: Identifiable, Equatable, Sendable {
         self.oobURLs = oobURLs
         self.requestsReceipt = requestsReceipt
         self.isMarkable = isMarkable
+        self.isEncrypted = isEncrypted
     }
 
     init?(from stanza: Stanza, ourBareJID: String, overrideTimestamp: Date? = nil, archiveID: String? = nil) {
@@ -290,18 +294,23 @@ public struct Message: Identifiable, Equatable, Sendable {
         senderFullJID = from.isEmpty ? nil : from
         body = rawBody.isEmpty ? (parsedOOB.first ?? "") : rawBody
 
-        let parsedOriginID = stanza.child("origin-id", xmlns: "urn:xmpp:sid:0")?["id"]
+        func nonEmpty(_ raw: String?) -> String? {
+            guard let raw, !raw.isEmpty else { return nil }
+            return raw
+        }
+        let parsedOriginID = nonEmpty(stanza.child("origin-id", xmlns: "urn:xmpp:sid:0")?["id"])
         let ownArchiveStanzaID = stanza.childrenNamed("stanza-id", xmlns: "urn:xmpp:sid:0")
-            .first(where: { $0["by"] == ourBareJID })?["id"]
+            .first(where: { $0["by"] == ourBareJID && !($0["id"] ?? "").isEmpty })?["id"]
         originID = parsedOriginID
-        stanzaID = archiveID ?? ownArchiveStanzaID
-        id = stanza.id ?? parsedOriginID ?? stanzaID ?? UUID().uuidString
+        stanzaID = nonEmpty(archiveID) ?? ownArchiveStanzaID
+        id = nonEmpty(stanza.id) ?? parsedOriginID ?? stanzaID ?? UUID().uuidString
 
-        replyToID = stanza.child("reply", xmlns: "urn:xmpp:reply:0")?["id"]
-        replacesID = stanza.child("replace", xmlns: "urn:xmpp:message-correct:0")?["id"]
+        replyToID = nonEmpty(stanza.child("reply", xmlns: "urn:xmpp:reply:0")?["id"])
+        replacesID = nonEmpty(stanza.child("replace", xmlns: "urn:xmpp:message-correct:0")?["id"])
         oobURLs = parsedOOB
         requestsReceipt = stanza.child("request", xmlns: "urn:xmpp:receipts") != nil
         isMarkable = stanza.child("markable", xmlns: "urn:xmpp:chat-markers:0") != nil
+        isEncrypted = false
 
         if let overrideTimestamp {
             timestamp = overrideTimestamp

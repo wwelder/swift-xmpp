@@ -25,6 +25,15 @@ import Foundation
 public protocol OMEMOKeyStore: AnyObject {
     func loadIdentity() -> (identity: IdentityKey, deviceID: UInt32)?
     func saveIdentity(seed: Data, deviceID: UInt32)
+    /// Optional durable persistence for prekeys and Double Ratchet sessions so
+    /// established sessions survive app relaunches and session replacements.
+    func loadState() throws -> Data?
+    func saveState(_ data: Data) throws
+}
+
+public extension OMEMOKeyStore {
+    func loadState() throws -> Data? { nil }
+    func saveState(_ data: Data) throws {}
 }
 
 /// Answers the engine's bundle requests by fetching from PEP through the live

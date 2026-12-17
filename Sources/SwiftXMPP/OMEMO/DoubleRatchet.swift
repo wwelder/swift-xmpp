@@ -35,6 +35,7 @@ struct DoubleRatchet {
     /// an attacker who can make us skip keys can otherwise make us allocate
     /// without limit.
     private static let maxSkip = 1000
+    private static let maxTotalSkipped = 2000
 
     private var rootKey: SymmetricKey
     private var sendingChainKey: SymmetricKey?
@@ -126,6 +127,86 @@ struct DoubleRatchet {
         self.remoteIdentity = remoteIdentity
     }
 
+    // MARK: persistence
+
+    struct Snapshot: Codable {
+        struct SkippedEntry: Codable {
+            let ratchet: Data
+            let index: Int
+            let key: Data
+        }
+
+        let rootKey: Data
+        let sendingChainKey: Data?
+        let receivingChainKey: Data?
+        let selfRatchetPrivate: Data
+        let remoteRatchetPublic: Data?
+        let selfIdentity: Data
+        let remoteIdentity: Data
+        let sendCount: Int
+        let receiveCount: Int
+        let previousSendCount: Int
+        let skipped: [SkippedEntry]
+    }
+
+    func exportSnapshot() -> Snapshot {
+        Snapshot(
+            rootKey: rootKey.withUnsafeBytes { Data($0) },
+            sendingChainKey: sendingChainKey.map { $0.withUnsafeBytes { Data($0) } },
+            receivingChainKey: receivingChainKey.map { $0.withUnsafeBytes { Data($0) } },
+            selfRatchetPrivate: selfRatchetPrivate.rawRepresentation,
+            remoteRatchetPublic: remoteRatchetPublic,
+            selfIdentity: selfIdentity,
+            remoteIdentity: remoteIdentity,
+            sendCount: sendCount,
+            receiveCount: receiveCount,
+            previousSendCount: previousSendCount,
+            skipped: skipped.map {
+                Snapshot.SkippedEntry(
+                    ratchet: $0.key.ratchet,
+                    index: $0.key.index,
+                    key: $0.value.withUnsafeBytes { Data($0) }
+                )
+            }
+        )
+    }
+
+    init(snapshot: Snapshot) throws {
+        guard snapshot.rootKey.count == 32,
+              snapshot.selfRatchetPrivate.count == 32,
+              snapshot.selfIdentity.count == 32,
+              snapshot.remoteIdentity.count == 32,
+              snapshot.sendingChainKey.map({ $0.count == 32 }) ?? true,
+              snapshot.receivingChainKey.map({ $0.count == 32 }) ?? true,
+              snapshot.remoteRatchetPublic.map({ $0.count == 32 }) ?? true,
+              (0...Int(UInt32.max)).contains(snapshot.sendCount),
+              (0...Int(UInt32.max)).contains(snapshot.receiveCount),
+              (0...Int(UInt32.max)).contains(snapshot.previousSendCount),
+              snapshot.skipped.count <= Self.maxTotalSkipped else {
+            throw OMEMOError.malformedMessage
+        }
+        self.rootKey = SymmetricKey(data: snapshot.rootKey)
+        self.sendingChainKey = snapshot.sendingChainKey.map { SymmetricKey(data: $0) }
+        self.receivingChainKey = snapshot.receivingChainKey.map { SymmetricKey(data: $0) }
+        self.selfRatchetPrivate = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: snapshot.selfRatchetPrivate)
+        self.remoteRatchetPublic = snapshot.remoteRatchetPublic
+        self.selfIdentity = snapshot.selfIdentity
+        self.remoteIdentity = snapshot.remoteIdentity
+        self.sendCount = snapshot.sendCount
+        self.receiveCount = snapshot.receiveCount
+        self.previousSendCount = snapshot.previousSendCount
+        var restoredSkipped: [SkippedKey: SymmetricKey] = [:]
+        for entry in snapshot.skipped {
+            guard entry.ratchet.count == 32,
+                  entry.key.count == 32,
+                  (0...Int(UInt32.max)).contains(entry.index) else {
+                throw OMEMOError.malformedMessage
+            }
+            restoredSkipped[SkippedKey(ratchet: entry.ratchet, index: entry.index)] = SymmetricKey(data: entry.key)
+        }
+        self.skipped = restoredSkipped
+    }
+
     // MARK: sending
 
     mutating func encrypt(_ plaintext: Data, associatedData: Data = Data()) throws -> EncryptedMessage {
@@ -190,7 +271,9 @@ struct DoubleRatchet {
     /// so they can still be decrypted when they arrive out of order.
     private mutating func skipReceivingKeys(until target: Int) throws {
         guard let chainKey = receivingChainKey, let ratchet = remoteRatchetPublic else { return }
-        guard target - receiveCount <= Self.maxSkip else {
+        guard target >= receiveCount else { return }
+        let delta = target - receiveCount
+        guard delta <= Self.maxSkip, skipped.count + delta <= Self.maxTotalSkipped else {
             throw OMEMOError.skippedTooManyMessages
         }
         var chain = chainKey
