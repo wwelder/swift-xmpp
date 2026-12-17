@@ -157,6 +157,7 @@ public enum OMEMOError: Error, LocalizedError {
     case messageAuthenticationFailed
     case skippedTooManyMessages
     case malformedMessage
+    case noRecipientDevices
 
     public var errorDescription: String? {
         switch self {
@@ -168,6 +169,8 @@ public enum OMEMOError: Error, LocalizedError {
             "Too many messages are missing to safely catch up."
         case .malformedMessage:
             "The encrypted message was malformed."
+        case .noRecipientDevices:
+            "The recipient has no published encryption devices."
         }
     }
 }

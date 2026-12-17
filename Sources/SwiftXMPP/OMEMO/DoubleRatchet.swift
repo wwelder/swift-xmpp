@@ -126,6 +126,68 @@ struct DoubleRatchet {
         self.remoteIdentity = remoteIdentity
     }
 
+    // MARK: persistence
+
+    struct Snapshot: Codable {
+        struct SkippedEntry: Codable {
+            let ratchet: Data
+            let index: Int
+            let key: Data
+        }
+
+        let rootKey: Data
+        let sendingChainKey: Data?
+        let receivingChainKey: Data?
+        let selfRatchetPrivate: Data
+        let remoteRatchetPublic: Data?
+        let selfIdentity: Data
+        let remoteIdentity: Data
+        let sendCount: Int
+        let receiveCount: Int
+        let previousSendCount: Int
+        let skipped: [SkippedEntry]
+    }
+
+    func exportSnapshot() -> Snapshot {
+        Snapshot(
+            rootKey: rootKey.withUnsafeBytes { Data($0) },
+            sendingChainKey: sendingChainKey.map { $0.withUnsafeBytes { Data($0) } },
+            receivingChainKey: receivingChainKey.map { $0.withUnsafeBytes { Data($0) } },
+            selfRatchetPrivate: selfRatchetPrivate.rawRepresentation,
+            remoteRatchetPublic: remoteRatchetPublic,
+            selfIdentity: selfIdentity,
+            remoteIdentity: remoteIdentity,
+            sendCount: sendCount,
+            receiveCount: receiveCount,
+            previousSendCount: previousSendCount,
+            skipped: skipped.map {
+                Snapshot.SkippedEntry(
+                    ratchet: $0.key.ratchet,
+                    index: $0.key.index,
+                    key: $0.value.withUnsafeBytes { Data($0) }
+                )
+            }
+        )
+    }
+
+    init(snapshot: Snapshot) throws {
+        self.rootKey = SymmetricKey(data: snapshot.rootKey)
+        self.sendingChainKey = snapshot.sendingChainKey.map { SymmetricKey(data: $0) }
+        self.receivingChainKey = snapshot.receivingChainKey.map { SymmetricKey(data: $0) }
+        self.selfRatchetPrivate = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: snapshot.selfRatchetPrivate)
+        self.remoteRatchetPublic = snapshot.remoteRatchetPublic
+        self.selfIdentity = snapshot.selfIdentity
+        self.remoteIdentity = snapshot.remoteIdentity
+        self.sendCount = snapshot.sendCount
+        self.receiveCount = snapshot.receiveCount
+        self.previousSendCount = snapshot.previousSendCount
+        var restoredSkipped: [SkippedKey: SymmetricKey] = [:]
+        for entry in snapshot.skipped {
+            restoredSkipped[SkippedKey(ratchet: entry.ratchet, index: entry.index)] = SymmetricKey(data: entry.key)
+        }
+        self.skipped = restoredSkipped
+    }
+
     // MARK: sending
 
     mutating func encrypt(_ plaintext: Data, associatedData: Data = Data()) throws -> EncryptedMessage {

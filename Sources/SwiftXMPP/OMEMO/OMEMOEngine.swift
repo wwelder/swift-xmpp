@@ -66,6 +66,54 @@ public actor OMEMOEngine {
         oneTimePreKeys = otks
     }
 
+    private struct StateSnapshot: Codable {
+        let signedPreKey: Data
+        let signedPreKeyID: UInt32
+        let oneTimePreKeys: [UInt32: Data]
+        let sessions: [String: DoubleRatchet.Snapshot]
+    }
+
+    /// Restore a previously exported engine state (signed prekey, remaining one-time
+    /// prekeys, and active Double Ratchet sessions) for the same identity and device ID.
+    public init(identity: IdentityKey, deviceID: UInt32, stateData: Data) throws {
+        let snapshot = try JSONDecoder().decode(StateSnapshot.self, from: stateData)
+        self.identity = identity
+        self.deviceID = deviceID
+        self.signedPreKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: snapshot.signedPreKey)
+        self.signedPreKeyID = snapshot.signedPreKeyID
+        var otks: [UInt32: Curve25519.KeyAgreement.PrivateKey] = [:]
+        for (id, raw) in snapshot.oneTimePreKeys {
+            otks[id] = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw)
+        }
+        self.oneTimePreKeys = otks
+        var restoredSessions: [String: DoubleRatchet] = [:]
+        for (key, ratchetSnap) in snapshot.sessions {
+            restoredSessions[key] = try DoubleRatchet(snapshot: ratchetSnap)
+        }
+        self.sessions = restoredSessions
+    }
+
+    /// Export signed prekey, remaining one-time prekeys, and active Double Ratchet sessions.
+    public func exportState() throws -> Data {
+        let snapshot = StateSnapshot(
+            signedPreKey: signedPreKey.rawRepresentation,
+            signedPreKeyID: signedPreKeyID,
+            oneTimePreKeys: oneTimePreKeys.mapValues(\.rawRepresentation),
+            sessions: sessions.mapValues { $0.exportSnapshot() }
+        )
+        return try JSONEncoder().encode(snapshot)
+    }
+
+    /// Replenish one-time prekeys if the pool drops below `minimum`. Returns true if
+    /// new prekeys were generated and the bundle should be republished.
+    public func replenishPreKeysIfNeeded(minimum: Int = 20, target: Int = 100) -> Bool {
+        guard oneTimePreKeys.count < minimum else { return false }
+        while oneTimePreKeys.count < target {
+            oneTimePreKeys[UInt32.random(in: 1...UInt32.max)] = Curve25519.KeyAgreement.PrivateKey()
+        }
+        return true
+    }
+
     public func setBundleSource(_ source: OMEMOBundleSource) {
         bundleSource = source
     }
@@ -102,6 +150,7 @@ public actor OMEMOEngine {
     public func encrypt(_ plaintext: Data, for jid: String) async throws -> EncryptedElement.Message {
         guard let source = bundleSource else { throw OMEMOError.malformedMessage }
         let devices = try await source.deviceIDs(for: jid)
+        guard !devices.isEmpty else { throw OMEMOError.noRecipientDevices }
         let (payload, iv, keyAndTag) = try EncryptedElement.encryptBody(plaintext)
 
         var keys: [EncryptedElement.Key] = []
@@ -140,6 +189,7 @@ public actor OMEMOEngine {
             keys.append(.init(deviceID: device, data: blob, isPreKey: isPreKey))
         }
 
+        guard !keys.isEmpty else { throw OMEMOError.noRecipientDevices }
         return EncryptedElement.Message(senderDeviceID: deviceID, keys: keys, payload: payload, iv: iv)
     }
 
