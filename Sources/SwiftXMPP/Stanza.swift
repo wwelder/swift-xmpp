@@ -21,7 +21,7 @@ import Foundation
 /// no DTDs, no comments, no processing instructions, and only the five
 /// predefined entities. That is why this can be a plain struct and the parser
 /// can be a few hundred lines rather than a dependency.
-public struct Stanza {
+public struct Stanza: Equatable, Sendable {
     public var name: String
     public var attributes: [String: String]
     public var children: [Stanza]

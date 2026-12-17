@@ -60,7 +60,9 @@ final class EventAdmissionTests: XCTestCase {
         let observer = Task {
             for await event in events {
                 switch event {
-                case .message, .presence, .rosterChanged, .rosterLoaded: content.fulfill()
+                case .message, .presence, .rosterChanged, .rosterLoaded,
+                     .chatState, .receipt, .chatMarker, .reaction, .retraction:
+                    content.fulfill()
                 default: break
                 }
             }
