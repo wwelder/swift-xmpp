@@ -243,6 +243,12 @@ public struct Message: Identifiable, Equatable, Sendable {
     public let isMarkable: Bool
     /// True when this message was sent or decrypted with OMEMO end-to-end encryption.
     public let isEncrypted: Bool
+    /// RFC 6121 `<thread>` identifier when present.
+    public let threadID: String?
+    /// XEP-0382 `<spoiler xmlns="urn:xmpp:spoiler:0"/>` flag.
+    public let isSpoiler: Bool
+    /// Optional XEP-0382 spoiler hint text.
+    public let spoilerHint: String?
 
     public init(
         id: String,
@@ -258,7 +264,10 @@ public struct Message: Identifiable, Equatable, Sendable {
         oobURLs: [String] = [],
         requestsReceipt: Bool = false,
         isMarkable: Bool = false,
-        isEncrypted: Bool = false
+        isEncrypted: Bool = false,
+        threadID: String? = nil,
+        isSpoiler: Bool = false,
+        spoilerHint: String? = nil
     ) {
         self.id = id
         self.counterpart = counterpart
@@ -274,6 +283,9 @@ public struct Message: Identifiable, Equatable, Sendable {
         self.requestsReceipt = requestsReceipt
         self.isMarkable = isMarkable
         self.isEncrypted = isEncrypted
+        self.threadID = threadID
+        self.isSpoiler = isSpoiler
+        self.spoilerHint = spoilerHint
     }
 
     init?(from stanza: Stanza, ourBareJID: String, overrideTimestamp: Date? = nil, archiveID: String? = nil) {
@@ -311,6 +323,15 @@ public struct Message: Identifiable, Equatable, Sendable {
         requestsReceipt = stanza.child("request", xmlns: "urn:xmpp:receipts") != nil
         isMarkable = stanza.child("markable", xmlns: "urn:xmpp:chat-markers:0") != nil
         isEncrypted = false
+        threadID = nonEmpty(stanza.childText("thread")?.trimmingCharacters(in: .whitespacesAndNewlines))
+        if let spoilerEl = stanza.child("spoiler", xmlns: "urn:xmpp:spoiler:0") {
+            isSpoiler = true
+            let trimmedHint = spoilerEl.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            spoilerHint = trimmedHint.isEmpty ? nil : trimmedHint
+        } else {
+            isSpoiler = false
+            spoilerHint = nil
+        }
 
         if let overrideTimestamp {
             timestamp = overrideTimestamp
