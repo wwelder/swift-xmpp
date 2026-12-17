@@ -40,6 +40,18 @@ public actor XMPPSession {
         static let push = "urn:xmpp:push:0"
         static let dataForms = "jabber:x:data"
         static let omemo = OMEMONamespace.encrypted
+        static let mam = "urn:xmpp:mam:2"
+        static let rsm = "http://jabber.org/protocol/rsm"
+        static let chatStates = "http://jabber.org/protocol/chatstates"
+        static let receipts = "urn:xmpp:receipts"
+        static let chatMarkers = "urn:xmpp:chat-markers:0"
+        static let replies = "urn:xmpp:reply:0"
+        static let reactions = "urn:xmpp:reactions:0"
+        static let messageCorrect = "urn:xmpp:message-correct:0"
+        static let retract = "urn:xmpp:message-retract:1"
+        static let retractLegacy = "urn:xmpp:message-retract:0"
+        static let oob = "jabber:x:oob"
+        static let stanzaID = "urn:xmpp:sid:0"
     }
 
     public enum Failure: Error, LocalizedError {
@@ -145,10 +157,13 @@ public actor XMPPSession {
     /// different things to a user watching a spinner.
     public var canResume: Bool { management.resumeToken != nil }
 
-    /// Elements the negotiation is waiting for, and IQ replies by id.
+    /// Elements the negotiation is waiting for, IQ replies by id, and active/completed MAM collectors.
     private var elementWaiters: [(Stanza) -> Bool] = []
     private var elementContinuations: [CheckedContinuation<Stanza, Error>] = []
     private var iqContinuations: [String: CheckedContinuation<Stanza, Error>] = [:]
+    private var mamCollectors: [String: [ArchiveEntry]] = [:]
+    private var mamQueryForIQ: [String: String] = [:]
+    private var completedMAM: [String: [ArchiveEntry]] = [:]
 
     public private(set) var boundJID: String?
 
@@ -166,6 +181,11 @@ public actor XMPPSession {
         case rosterChanged(Contact)
         case presence(ContactPresence)
         case message(Message)
+        case chatState(ChatStateEvent)
+        case receipt(ReceiptEvent)
+        case chatMarker(ChatMarkerEvent)
+        case reaction(ReactionEvent)
+        case retraction(RetractionEvent)
         /// The connection dropped and we are trying to get it back. Distinct
         /// from `disconnected`, because a spinner and a login screen are very
         /// different answers to the same event.
@@ -574,6 +594,7 @@ public actor XMPPSession {
     public func disconnect() {
         deliberatelyClosed = true
         admission.reset()
+        failAllWaiters(with: StreamTransport.Failure.closedByPeer)
         let unavailable = boundJID == nil ? "" : Stanza("presence", ["type": "unavailable"]).xml
         transport.finish(unavailable + "</stream:stream>")
     }
@@ -948,23 +969,270 @@ public actor XMPPSession {
         _ = try? await waitForIQ(id: id)
     }
 
-    /// Send a chat message. Returns the id it was sent with, so a caller can
-    /// match it to a delivery receipt later.
+    /// Send a chat message. Returns the message as sent, so a caller can match it
+    /// to a delivery receipt, chat marker, correction, or retraction later.
     @discardableResult
     public func send(_ body: String, to jid: String) -> Message? {
+        send(body, to: jid, replyTo: nil, replyToAuthor: nil, replacing: nil, oobURL: nil, requestReceipt: false)
+    }
+
+    /// Send a chat message with optional standard XEP extensions:
+    /// - `replyTo`: XEP-0461 quoted reply target message ID
+    /// - `replyToAuthor`: XEP-0461 `to` attribute identifying the referenced message's author (defaults to `jid`)
+    /// - `replacing`: XEP-0308 last message correction target ID
+    /// - `oobURL`: XEP-0066 out-of-band attachment URL (used as fallback body when `body` is empty)
+    /// - `requestReceipt`: XEP-0184 delivery receipt request + XEP-0333 markable hint
+    @discardableResult
+    public func send(
+        _ body: String,
+        to jid: String,
+        replyTo: String? = nil,
+        replyToAuthor: String? = nil,
+        replacing: String? = nil,
+        oobURL: String? = nil,
+        requestReceipt: Bool = false
+    ) -> Message? {
+        let effectiveBody = body.isEmpty ? (oobURL ?? "") : body
+        guard !effectiveBody.isEmpty else { return nil }
         let id = UUID().uuidString
+        var children: [Stanza] = [
+            Stanza("body", text: effectiveBody),
+            Stanza("origin-id", ["xmlns": Namespace.stanzaID, "id": id]),
+        ]
+        if let replyTo, !replyTo.isEmpty {
+            let author = (replyToAuthor?.isEmpty == false ? replyToAuthor : nil) ?? jid
+            children.append(Stanza("reply", ["xmlns": Namespace.replies, "to": author, "id": replyTo]))
+        }
+        if let replacing, !replacing.isEmpty {
+            children.append(Stanza("replace", ["xmlns": Namespace.messageCorrect, "id": replacing]))
+        }
+        if let oobURL, !oobURL.isEmpty {
+            children.append(Stanza("x", ["xmlns": Namespace.oob], children: [Stanza("url", text: oobURL)]))
+        }
+        if requestReceipt {
+            children.append(Stanza("request", ["xmlns": Namespace.receipts]))
+            children.append(Stanza("markable", ["xmlns": Namespace.chatMarkers]))
+        }
         let stanza = Stanza(
             "message",
             ["to": jid, "type": "chat", "id": id, "from": ourBareJID],
-            children: [Stanza("body", text: body)]
+            children: children
         )
         sendCounted(stanza)
-        // Ask the server to confirm it. Without this the client knows only that
-        // the bytes were written to a socket, which is not the same as the
-        // message existing anywhere else — and the difference is exactly what
-        // stream management was added to close.
         requestAcknowledgement()
         return Message(from: stanza, ourBareJID: ourBareJID)
+    }
+
+    /// XEP-0085. Send a chat state notification (e.g. `composing`, `paused`, `active`).
+    public func sendChatState(_ state: ChatState, to jid: String) {
+        let stanza = Stanza(
+            "message",
+            ["to": jid, "type": "chat", "id": UUID().uuidString],
+            children: [Stanza(state.rawValue, ["xmlns": Namespace.chatStates])]
+        )
+        sendCounted(stanza)
+    }
+
+    /// XEP-0184. Acknowledge receipt of a message by its stanza ID.
+    public func sendReceipt(for messageID: String, to jid: String) {
+        guard !messageID.isEmpty else { return }
+        let stanza = Stanza(
+            "message",
+            ["to": jid, "type": "chat", "id": UUID().uuidString],
+            children: [Stanza("received", ["xmlns": Namespace.receipts, "id": messageID])]
+        )
+        sendCounted(stanza)
+    }
+
+    /// XEP-0333. Send a chat marker (`received`, `displayed`, `acknowledged`) for `messageID`.
+    public func sendChatMarker(_ kind: ChatMarkerEvent.Kind, for messageID: String, to jid: String) {
+        guard !messageID.isEmpty else { return }
+        let stanza = Stanza(
+            "message",
+            ["to": jid, "type": "chat", "id": UUID().uuidString],
+            children: [Stanza(kind.rawValue, ["xmlns": Namespace.chatMarkers, "id": messageID])]
+        )
+        sendCounted(stanza)
+    }
+
+    /// XEP-0444. Publish the sender's complete reaction set for `messageID`.
+    /// Pass an empty array to clear all reactions on that message.
+    public func sendReactions(_ emojis: [String], to messageID: String, peer jid: String) {
+        guard !messageID.isEmpty else { return }
+        let reactionChildren = emojis.map { Stanza("reaction", text: $0) }
+        let stanza = Stanza(
+            "message",
+            ["to": jid, "type": "chat", "id": UUID().uuidString],
+            children: [
+                Stanza("reactions", ["xmlns": Namespace.reactions, "id": messageID], children: reactionChildren),
+                Stanza("store", ["xmlns": "urn:xmpp:hints"]),
+            ]
+        )
+        sendCounted(stanza)
+        requestAcknowledgement()
+    }
+
+    /// XEP-0424. Retract a previously sent message by its origin/stanza ID.
+    public func retractMessage(_ messageID: String, to jid: String) {
+        guard !messageID.isEmpty else { return }
+        let stanza = Stanza(
+            "message",
+            ["to": jid, "type": "chat", "id": UUID().uuidString],
+            children: [
+                Stanza("retract", ["xmlns": Namespace.retract, "id": messageID]),
+                Stanza("store", ["xmlns": "urn:xmpp:hints"]),
+            ]
+        )
+        sendCounted(stanza)
+        requestAcknowledgement()
+    }
+
+    /// XEP-0313 + XEP-0059. Query Message Archive Management for a page of archived entries
+    /// (messages, reactions, and retractions in server order).
+    /// Pass `jid` to filter to one conversation, and `before` (the `firstID` of the previous page,
+    /// or `nil` for the most recent page) to paginate backward.
+    public func fetchArchive(
+        with jid: String? = nil,
+        before: String? = nil,
+        limit: Int = 50
+    ) async throws -> ArchivePage {
+        let queryID = UUID().uuidString
+        let iqID = UUID().uuidString
+        let clampedLimit = max(1, min(limit, 200))
+        mamCollectors[queryID] = []
+        mamQueryForIQ[iqID] = queryID
+        defer {
+            mamCollectors.removeValue(forKey: queryID)
+            mamQueryForIQ.removeValue(forKey: iqID)
+            completedMAM.removeValue(forKey: queryID)
+        }
+
+        var formFields: [Stanza] = [
+            Stanza("field", ["var": "FORM_TYPE", "type": "hidden"], children: [Stanza("value", text: Namespace.mam)]),
+        ]
+        if let jid, !jid.isEmpty {
+            formFields.append(Stanza("field", ["var": "with"], children: [Stanza("value", text: jid)]))
+        }
+        var rsmChildren: [Stanza] = [Stanza("max", text: String(clampedLimit))]
+        if let before, !before.isEmpty {
+            rsmChildren.append(Stanza("before", text: before))
+        } else {
+            rsmChildren.append(Stanza("before"))
+        }
+
+        let query = Stanza("query", ["xmlns": Namespace.mam, "queryid": queryID], children: [
+            Stanza("x", ["xmlns": Namespace.dataForms, "type": "submit"], children: formFields),
+            Stanza("set", ["xmlns": Namespace.rsm], children: rsmChildren),
+        ])
+        sendCounted(Stanza("iq", ["type": "set", "id": iqID], children: [query]))
+        let reply = try await waitForIQ(id: iqID)
+        let collected = completedMAM.removeValue(forKey: queryID)
+            ?? mamCollectors.removeValue(forKey: queryID)
+            ?? []
+        return Self.parseArchiveFin(reply, entries: collected)
+    }
+
+    static func parseArchiveFin(_ iq: Stanza, entries: [ArchiveEntry]) -> ArchivePage {
+        let fin = iq.child("fin", xmlns: Namespace.mam)
+        let rsm = fin?.child("set", xmlns: Namespace.rsm)
+        let firstID = rsm?.childText("first")
+        let lastID = rsm?.childText("last")
+        let isComplete = fin?["complete"] == "true" || fin?["complete"] == "1"
+        return ArchivePage(entries: entries, firstID: firstID, lastID: lastID, isComplete: isComplete)
+    }
+
+    /// Unwrap an XEP-0313 MAM `<result>` message after verifying the outer `from`
+    /// is either omitted or our own bare JID (XEP-0313 §4.1.2).
+    static func unwrapMAMResult(_ element: Stanza, ourBareJID: String) -> (queryID: String, entry: ArchiveEntry)? {
+        guard let result = element.child("result", xmlns: Namespace.mam),
+              let queryID = result["queryid"], !queryID.isEmpty else { return nil }
+        if let from = element.from, !from.isEmpty {
+            let bareFrom = from.split(separator: "/").first.map(String.init) ?? from
+            guard bareFrom == ourBareJID else { return nil }
+        }
+        guard let forwarded = result.child("forwarded", xmlns: Namespace.forward),
+              let inner = forwarded.child("message"),
+              inner.type != "error" else { return nil }
+        if let retraction = parseRetraction(inner, ourBareJID: ourBareJID) {
+            return (queryID, .retraction(retraction))
+        }
+        if let reaction = parseReaction(inner, ourBareJID: ourBareJID) {
+            return (queryID, .reaction(reaction))
+        }
+        let stamp = forwarded.child("delay")?["stamp"].flatMap(Message.parseISO8601)
+        guard let message = Message(from: inner, ourBareJID: ourBareJID, overrideTimestamp: stamp, archiveID: result["id"]) else {
+            return nil
+        }
+        return (queryID, .message(message))
+    }
+
+    static func parseChatState(_ element: Stanza, ourBareJID: String) -> ChatStateEvent? {
+        guard element.type != "error", let from = element.from, !from.isEmpty else { return nil }
+        let bare = from.split(separator: "/").first.map(String.init) ?? from
+        guard bare != ourBareJID else { return nil }
+        for state in ChatState.allCases {
+            if element.child(state.rawValue, xmlns: Namespace.chatStates) != nil {
+                return ChatStateEvent(jid: bare, state: state)
+            }
+        }
+        return nil
+    }
+
+    static func parseReceipt(_ element: Stanza, ourBareJID: String) -> ReceiptEvent? {
+        guard element.type != "error", let from = element.from, !from.isEmpty,
+              let received = element.child("received", xmlns: Namespace.receipts),
+              let id = received["id"], !id.isEmpty else { return nil }
+        let bare = from.split(separator: "/").first.map(String.init) ?? from
+        guard bare != ourBareJID else { return nil }
+        return ReceiptEvent(jid: bare, messageID: id)
+    }
+
+    static func parseChatMarker(_ element: Stanza, ourBareJID: String) -> ChatMarkerEvent? {
+        guard element.type != "error" else { return nil }
+        let bareFrom = (element.from ?? "").split(separator: "/").first.map(String.init) ?? (element.from ?? "")
+        let bareTo = (element.to ?? "").split(separator: "/").first.map(String.init) ?? (element.to ?? "")
+        let isOutgoing = bareFrom == ourBareJID
+        let peer = isOutgoing ? bareTo : bareFrom
+        guard !peer.isEmpty else { return nil }
+        for kind in [ChatMarkerEvent.Kind.received, .displayed, .acknowledged] {
+            if let marker = element.child(kind.rawValue, xmlns: Namespace.chatMarkers),
+               let id = marker["id"], !id.isEmpty {
+                return ChatMarkerEvent(jid: peer, messageID: id, kind: kind, isOutgoing: isOutgoing)
+            }
+        }
+        return nil
+    }
+
+    static func parseReaction(_ element: Stanza, ourBareJID: String) -> ReactionEvent? {
+        guard let reactions = element.child("reactions", xmlns: Namespace.reactions),
+              let targetID = reactions["id"], !targetID.isEmpty else { return nil }
+        let bareFrom = (element.from ?? "").split(separator: "/").first.map(String.init) ?? (element.from ?? "")
+        let bareTo = (element.to ?? "").split(separator: "/").first.map(String.init) ?? (element.to ?? "")
+        let isOutgoing = bareFrom == ourBareJID
+        let peer = isOutgoing ? bareTo : bareFrom
+        guard !peer.isEmpty else { return nil }
+        let emojis = reactions.childrenNamed("reaction").map(\.text).filter { !$0.isEmpty }
+        return ReactionEvent(jid: peer, targetMessageID: targetID, emojis: emojis, isOutgoing: isOutgoing)
+    }
+
+    static func parseRetraction(_ element: Stanza, ourBareJID: String) -> RetractionEvent? {
+        let targetID: String?
+        if let retract = element.child("retract", xmlns: Namespace.retract), let id = retract["id"], !id.isEmpty {
+            targetID = id
+        } else if let applyTo = element.child("apply-to", xmlns: "urn:xmpp:fasten:0"),
+                  applyTo.child("retract", xmlns: Namespace.retractLegacy) != nil,
+                  let id = applyTo["id"], !id.isEmpty {
+            targetID = id
+        } else {
+            targetID = nil
+        }
+        guard let targetID else { return nil }
+        let bareFrom = (element.from ?? "").split(separator: "/").first.map(String.init) ?? (element.from ?? "")
+        let bareTo = (element.to ?? "").split(separator: "/").first.map(String.init) ?? (element.to ?? "")
+        let isOutgoing = bareFrom == ourBareJID
+        let peer = isOutgoing ? bareTo : bareFrom
+        guard !peer.isEmpty else { return nil }
+        return RetractionEvent(jid: peer, targetMessageID: targetID, isOutgoing: isOutgoing)
     }
 
     /// Ask to see a contact's presence. They must accept; `pendingOut` on the
@@ -1172,6 +1440,10 @@ public actor XMPPSession {
         }
         if element.name == "iq", let id = element.id,
            let continuation = iqContinuations.removeValue(forKey: id) {
+            if let queryID = mamQueryForIQ.removeValue(forKey: id),
+               let collected = mamCollectors.removeValue(forKey: queryID) {
+                completedMAM[queryID] = collected
+            }
             if element.type == "error" {
                 let condition = element.child("error")?.children.first?.name ?? "error"
                 continuation.resume(throwing: Failure.unexpected(condition))
@@ -1221,17 +1493,38 @@ public actor XMPPSession {
         guard admission.authenticated, isSecure, transport.isTLSVerified, boundJID != nil else { return }
         switch element.name {
         case "message":
+            guard element.type != "error" else { return }
+            if let mam = Self.unwrapMAMResult(element, ourBareJID: ourBareJID),
+               mamCollectors[mam.queryID] != nil {
+                mamCollectors[mam.queryID]?.append(mam.entry)
+                return
+            }
             if element.child("encrypted", xmlns: Namespace.omemo) != nil {
                 let from = element.from ?? ""
                 let bareFrom = from.split(separator: "/").first.map(String.init) ?? from
                 Task { await handleEncryptedMessage(element, from: bareFrom) }
                 return
             }
-            if let carbon = Self.unwrapCarbon(element, ourBareJID: ourBareJID) {
-                if let message = Message(from: carbon, ourBareJID: ourBareJID) {
-                    emit(.message(message))
-                }
-            } else if let message = Message(from: element, ourBareJID: ourBareJID) {
+            let effective = Self.unwrapCarbon(element, ourBareJID: ourBareJID) ?? element
+            guard effective.type != "error" else { return }
+            if let retraction = Self.parseRetraction(effective, ourBareJID: ourBareJID) {
+                emit(.retraction(retraction))
+                return
+            }
+            if let reaction = Self.parseReaction(effective, ourBareJID: ourBareJID) {
+                emit(.reaction(reaction))
+                return
+            }
+            if let receipt = Self.parseReceipt(effective, ourBareJID: ourBareJID) {
+                emit(.receipt(receipt))
+            }
+            if let marker = Self.parseChatMarker(effective, ourBareJID: ourBareJID) {
+                emit(.chatMarker(marker))
+            }
+            if let state = Self.parseChatState(effective, ourBareJID: ourBareJID) {
+                emit(.chatState(state))
+            }
+            if let message = Message(from: effective, ourBareJID: ourBareJID) {
                 emit(.message(message))
             }
         case "presence":
@@ -1278,6 +1571,8 @@ public actor XMPPSession {
         elementContinuations = []
         elementWaiters = []
         iqContinuations = [:]
+        mamCollectors = [:]
+        mamQueryForIQ = [:]
         for continuation in waiting { continuation.resume(throwing: error) }
     }
 }
