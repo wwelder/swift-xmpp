@@ -330,4 +330,58 @@ final class MUCOmemoPersistenceTests: XCTestCase {
         XCTAssertEqual(recvRouting.counterpart, "bob@example.org")
         XCTAssertFalse(recvRouting.isOutgoing)
     }
+
+    func testMAMSkipsOMEMOAndEMEStanzas() {
+        let encryptedInner = Stanza("message", ["type": "chat", "from": "bob@example.org", "to": "alice@example.org", "id": "m1"], children: [
+            Stanza("encrypted", ["xmlns": "eu.siacs.conversations.axolotl"]),
+            Stanza("body", text: "This message is OMEMO-encrypted."),
+        ])
+        let mamEnc = Stanza("message", ["from": "alice@example.org"], children: [
+            Stanza("result", ["xmlns": "urn:xmpp:mam:2", "queryid": "q1", "id": "arc-1"], children: [
+                Stanza("forwarded", ["xmlns": "urn:xmpp:forward:0"], children: [encryptedInner]),
+            ]),
+        ])
+        XCTAssertNil(XMPPSession.unwrapMAMResult(mamEnc, ourBareJID: "alice@example.org"))
+
+        let emeInner = Stanza("message", ["type": "chat", "from": "bob@example.org", "to": "alice@example.org", "id": "m2"], children: [
+            Stanza("encryption", ["xmlns": "urn:xmpp:eme:0", "namespace": "eu.siacs.conversations.axolotl"]),
+            Stanza("body", text: "This message is OMEMO-encrypted."),
+        ])
+        let mamEME = Stanza("message", ["from": "alice@example.org"], children: [
+            Stanza("result", ["xmlns": "urn:xmpp:mam:2", "queryid": "q1", "id": "arc-2"], children: [
+                Stanza("forwarded", ["xmlns": "urn:xmpp:forward:0"], children: [emeInner]),
+            ]),
+        ])
+        XCTAssertNil(XMPPSession.unwrapMAMResult(mamEME, ourBareJID: "alice@example.org"))
+    }
+
+    func testRoomErrorParsesMUCJoinFailureAndWriterInvalidationBlocksWrites() throws {
+        let errStanza = Stanza("presence", ["type": "error", "from": "Dev@Conference.Example.ORG/alice"], children: [
+            Stanza("x", ["xmlns": "http://jabber.org/protocol/muc"]),
+            Stanza("error", ["type": "cancel", "code": "409"], children: [
+                Stanza("conflict", ["xmlns": "urn:ietf:params:xml:ns:xmpp-stanzas"]),
+                Stanza("text", ["xmlns": "urn:ietf:params:xml:ns:xmpp-stanzas"], text: "Nickname already in use"),
+            ]),
+        ])
+        let roomErr = RoomError(from: errStanza)
+        XCTAssertEqual(roomErr?.roomJID, "dev@conference.example.org")
+        XCTAssertEqual(roomErr?.nick, "alice")
+        XCTAssertEqual(roomErr?.condition, "conflict")
+        XCTAssertEqual(roomErr?.text, "Nickname already in use")
+
+        final class InMemStore: OMEMOKeyStore {
+            var state: Data?
+            func loadIdentity() -> (identity: IdentityKey, deviceID: UInt32)? { nil }
+            func saveIdentity(seed: Data, deviceID: UInt32) {}
+            func loadState() throws -> Data? { state }
+            func saveState(_ data: Data) throws { state = data }
+        }
+        let store = InMemStore()
+        let writer = XMPPSession.SerializedOMEMOStateWriter(store: store)
+        try writer.write(revision: 1, data: Data("v1".utf8))
+        XCTAssertEqual(store.state, Data("v1".utf8))
+        writer.invalidate()
+        XCTAssertThrowsError(try writer.write(revision: 2, data: Data("v2".utf8)))
+        XCTAssertEqual(store.state, Data("v1".utf8))
+    }
 }

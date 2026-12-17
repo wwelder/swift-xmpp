@@ -167,6 +167,44 @@ public struct RoomPresence: Equatable, Sendable {
     }
 }
 
+/// XEP-0045 Multi-User Chat presence error (e.g. nickname conflict 409, password required 401, banned 403).
+public struct RoomError: Equatable, Sendable {
+    public let roomJID: String
+    public let nick: String?
+    public let condition: String
+    public let text: String?
+
+    public init(roomJID: String, nick: String?, condition: String, text: String? = nil) {
+        self.roomJID = JID(roomJID)?.bare ?? roomJID
+        self.nick = nick
+        self.condition = condition
+        self.text = text
+    }
+
+    init?(from stanza: Stanza) {
+        guard stanza.type == "error", let err = stanza.child("error") else { return nil }
+        let rawFrom = stanza.from ?? ""
+        guard !rawFrom.isEmpty else { return nil }
+        let rawRoom: String
+        let parsedNick: String?
+        if let slash = rawFrom.firstIndex(of: "/") {
+            rawRoom = String(rawFrom[..<slash])
+            let n = String(rawFrom[rawFrom.index(after: slash)...])
+            parsedNick = n.isEmpty ? nil : n
+        } else {
+            rawRoom = rawFrom
+            parsedNick = nil
+        }
+        guard let room = JID(rawRoom)?.bare else { return nil }
+        let cond = err.children.first(where: { $0.name != "text" })?.name ?? err["type"] ?? "unknown"
+        let errText = err.childText("text")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.roomJID = room
+        self.nick = parsedNick
+        self.condition = cond
+        self.text = errText?.isEmpty == false ? errText : nil
+    }
+}
+
 extension XMPPSession {
     enum MUCNS {
         static let muc = "http://jabber.org/protocol/muc"
