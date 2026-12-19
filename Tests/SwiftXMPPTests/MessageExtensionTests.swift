@@ -179,4 +179,118 @@ final class MessageExtensionTests: XCTestCase {
             RetractionEvent(jid: "bob@example.org", targetMessageID: "msg-5", isOutgoing: false)
         )
     }
+
+    func testBuildArchiveQuerySupportsBeforeAfterAndDefaultMostRecent() {
+        let recent = XMPPSession.buildArchiveQuery(queryID: "q-recent", limit: 50)
+        let recentRSM = recent.child("set", xmlns: "http://jabber.org/protocol/rsm")
+        XCTAssertEqual(recentRSM?.childText("max"), "50")
+        XCTAssertNotNil(recentRSM?.child("before"))
+        XCTAssertNil(recentRSM?.child("after"))
+
+        let backward = XMPPSession.buildArchiveQuery(queryID: "q-back", jid: "bob@example.org", before: "id-10", limit: 25)
+        let backwardRSM = backward.child("set", xmlns: "http://jabber.org/protocol/rsm")
+        XCTAssertEqual(backwardRSM?.childText("before"), "id-10")
+        XCTAssertNil(backwardRSM?.child("after"))
+
+        let forward = XMPPSession.buildArchiveQuery(queryID: "q-fwd", jid: "bob@example.org", after: "id-99", limit: 25)
+        let forwardRSM = forward.child("set", xmlns: "http://jabber.org/protocol/rsm")
+        XCTAssertEqual(forwardRSM?.childText("after"), "id-99")
+        XCTAssertNil(forwardRSM?.child("before"))
+
+        // Case-insensitive bare JID verification on outer MAM result `from`.
+        let mixedCaseResult = Stanza("message", ["from": "Alice@Example.ORG"], children: [
+            Stanza("result", ["xmlns": "urn:xmpp:mam:2", "queryid": "q-1", "id": "arch-20"], children: [
+                Stanza("forwarded", ["xmlns": "urn:xmpp:forward:0"], children: [
+                    Stanza("delay", ["xmlns": "urn:xmpp:delay", "stamp": "2026-12-18T12:00:00Z"]),
+                    Stanza("message", ["from": "bob@example.org/phone", "to": "alice@example.org", "id": "m20", "type": "chat"], children: [
+                        Stanza("body", text: "Hello from MAM"),
+                    ]),
+                ]),
+            ]),
+        ])
+        let unwrapped = XMPPSession.unwrapMAMResult(mixedCaseResult, ourBareJID: "alice@example.org")
+        XCTAssertEqual(unwrapped?.queryID, "q-1")
+    }
+
+    func testStartContinuesToCarbonsAndPresenceOnRosterServiceUnavailable() async throws {
+        let session = XMPPSession()
+        let events = await session.events
+        let lock = NSLock()
+        var sentStanzas: [Stanza] = []
+        var sawRosterEmpty = false
+
+        let observer = Task {
+            for await event in events {
+                if case let .rosterLoaded(contacts) = event {
+                    lock.withLock { sawRosterEmpty = contacts.isEmpty }
+                }
+            }
+        }
+        defer { observer.cancel() }
+
+        await session.testSetSendObserver { stanza in
+            lock.withLock { sentStanzas.append(stanza) }
+            if stanza.name == "iq", stanza.child("query", xmlns: "jabber:iq:roster") != nil, let id = stanza.id {
+                let errorReply = Stanza("iq", ["type": "error", "id": id], children: [
+                    Stanza("error", ["type": "cancel"], children: [
+                        Stanza("service-unavailable", ["xmlns": "urn:ietf:params:xml:ns:xmpp-stanzas"]),
+                    ]),
+                ])
+                Task { await session.testDeliverIQReply(errorReply) }
+            } else if stanza.name == "iq", stanza.child("enable", xmlns: "urn:xmpp:carbons:2") != nil, let id = stanza.id {
+                let okReply = Stanza("iq", ["type": "result", "id": id])
+                Task { await session.testDeliverIQReply(okReply) }
+            }
+        }
+
+        try await session.start()
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let sent = lock.withLock { sentStanzas }
+        XCTAssertEqual(sent.count, 3)
+        // RFC 6121 §2.1.3: roster get omits `to`.
+        XCTAssertEqual(sent[0].name, "iq")
+        XCTAssertNil(sent[0]["to"])
+        XCTAssertNotNil(sent[0].child("query", xmlns: "jabber:iq:roster"))
+        // Still enables carbons and sends initial presence despite roster error.
+        XCTAssertNotNil(sent[1].child("enable", xmlns: "urn:xmpp:carbons:2"))
+        XCTAssertEqual(sent[2].name, "presence")
+        XCTAssertTrue(lock.withLock { sawRosterEmpty })
+    }
+
+    func testStartThrowsOnConnectionLossDuringRosterGetWithoutSendingPresence() async {
+        let session = XMPPSession()
+        let events = await session.events
+        let lock = NSLock()
+        var sentStanzas: [Stanza] = []
+        var sawRosterEvent = false
+
+        let observer = Task {
+            for await event in events {
+                if case .rosterLoaded = event {
+                    lock.withLock { sawRosterEvent = true }
+                }
+            }
+        }
+        defer { observer.cancel() }
+
+        await session.testSetSendObserver { stanza in
+            lock.withLock { sentStanzas.append(stanza) }
+            if stanza.name == "iq", stanza.child("query", xmlns: "jabber:iq:roster") != nil {
+                Task { await session.simulateConnectionLoss() }
+            }
+        }
+
+        do {
+            try await session.start()
+            XCTFail("Expected start() to throw on connection loss during roster get")
+        } catch {
+            // Expected transport failure; must not hang or proceed to carbons/presence.
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        let sent = lock.withLock { sentStanzas }
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertFalse(lock.withLock { sawRosterEvent })
+    }
 }

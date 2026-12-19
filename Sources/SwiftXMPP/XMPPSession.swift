@@ -83,6 +83,7 @@ public actor XMPPSession {
     }
 
     private var transport = StreamTransport()
+    var testOnSendStanza: ((Stanza) -> Void)?
     private var parser = StreamParser()
 
     /// Raw bytes from the transport, in arrival order. A Task-per-read would let
@@ -1164,15 +1165,37 @@ public actor XMPPSession {
 
     /// Fetch the roster (RFC 6121 §2.1) and announce ourselves.
     ///
-    /// Presence is sent after the roster on purpose: the server starts pushing
-    /// contact presence the moment we send ours, and receiving presence for a
-    /// contact we do not yet know about means dropping it or guessing.
+    /// Presence is sent after the roster attempt on purpose: when the server
+    /// supports rosters, we learn about contacts before presence arrives.
+    /// Per RFC 6121 §2.1.3 the roster get omits `to`, and a roster error
+    /// (e.g. `service-unavailable` on servers without roster support) is
+    /// non-fatal so carbons and initial `<presence/>` are always sent.
     public func start() async throws {
-        let reply = try await request(to: ourBareJID, query: Stanza("query", ["xmlns": "jabber:iq:roster"]))
-        let contacts = reply.child("query")?.children.compactMap(Contact.init) ?? []
+        var contacts: [Contact] = []
+        do {
+            let reply = try await sendIQ(
+                type: "get",
+                to: nil,
+                child: Stanza("query", ["xmlns": "jabber:iq:roster"])
+            )
+            contacts = reply.child("query")?.children.compactMap(Contact.init) ?? []
+        } catch Failure.unexpected {
+            // IQ type='error' (e.g. service-unavailable, feature-not-implemented): non-fatal.
+        }
         emit(.rosterLoaded(contacts))
         await enableCarbons()
         sendCounted(Stanza("presence"))
+    }
+
+    /// Re-fetch the roster (RFC 6121 §2.1.3, omitting `to`) without failing the session if unsupported.
+    public func refreshRoster() async {
+        guard let reply = try? await sendIQ(
+            type: "get",
+            to: nil,
+            child: Stanza("query", ["xmlns": "jabber:iq:roster"])
+        ) else { return }
+        let contacts = reply.child("query")?.children.compactMap(Contact.init) ?? []
+        emit(.rosterLoaded(contacts))
     }
 
     /// XEP-0280. Ask the server to copy us on conversations happening on our
@@ -1319,16 +1342,17 @@ public actor XMPPSession {
 
     /// XEP-0313 + XEP-0059. Query Message Archive Management for a page of archived entries
     /// (messages, reactions, and retractions in server order).
-    /// Pass `jid` to filter to one conversation, and `before` (the `firstID` of the previous page,
-    /// or `nil` for the most recent page) to paginate backward.
+    /// Pass `jid` to filter to one conversation, `before` (the `firstID` of the previous page)
+    /// to paginate backward, or `after` (the `lastID` of the previous page) to paginate forward.
+    /// When both `before` and `after` are `nil`, fetches the most recent page (`<before/>`).
     public func fetchArchive(
         with jid: String? = nil,
         before: String? = nil,
+        after: String? = nil,
         limit: Int = 50
     ) async throws -> ArchivePage {
         let queryID = UUID().uuidString
         let iqID = UUID().uuidString
-        let clampedLimit = max(1, min(limit, 200))
         mamCollectors[queryID] = []
         mamQueryForIQ[iqID] = queryID
         defer {
@@ -1337,6 +1361,23 @@ public actor XMPPSession {
             completedMAM.removeValue(forKey: queryID)
         }
 
+        let query = Self.buildArchiveQuery(queryID: queryID, jid: jid, before: before, after: after, limit: limit)
+        sendCounted(Stanza("iq", ["type": "set", "id": iqID], children: [query]))
+        let reply = try await waitForIQ(id: iqID)
+        let collected = completedMAM.removeValue(forKey: queryID)
+            ?? mamCollectors.removeValue(forKey: queryID)
+            ?? []
+        return Self.parseArchiveFin(reply, entries: collected)
+    }
+
+    static func buildArchiveQuery(
+        queryID: String,
+        jid: String? = nil,
+        before: String? = nil,
+        after: String? = nil,
+        limit: Int = 50
+    ) -> Stanza {
+        let clampedLimit = max(1, min(limit, 200))
         var formFields: [Stanza] = [
             Stanza("field", ["var": "FORM_TYPE", "type": "hidden"], children: [Stanza("value", text: Namespace.mam)]),
         ]
@@ -1344,22 +1385,17 @@ public actor XMPPSession {
             formFields.append(Stanza("field", ["var": "with"], children: [Stanza("value", text: jid)]))
         }
         var rsmChildren: [Stanza] = [Stanza("max", text: String(clampedLimit))]
-        if let before, !before.isEmpty {
+        if let after, !after.isEmpty {
+            rsmChildren.append(Stanza("after", text: after))
+        } else if let before, !before.isEmpty {
             rsmChildren.append(Stanza("before", text: before))
         } else {
             rsmChildren.append(Stanza("before"))
         }
-
-        let query = Stanza("query", ["xmlns": Namespace.mam, "queryid": queryID], children: [
+        return Stanza("query", ["xmlns": Namespace.mam, "queryid": queryID], children: [
             Stanza("x", ["xmlns": Namespace.dataForms, "type": "submit"], children: formFields),
             Stanza("set", ["xmlns": Namespace.rsm], children: rsmChildren),
         ])
-        sendCounted(Stanza("iq", ["type": "set", "id": iqID], children: [query]))
-        let reply = try await waitForIQ(id: iqID)
-        let collected = completedMAM.removeValue(forKey: queryID)
-            ?? mamCollectors.removeValue(forKey: queryID)
-            ?? []
-        return Self.parseArchiveFin(reply, entries: collected)
     }
 
     static func parseArchiveFin(_ iq: Stanza, entries: [ArchiveEntry]) -> ArchivePage {
@@ -1378,7 +1414,7 @@ public actor XMPPSession {
               let queryID = result["queryid"], !queryID.isEmpty else { return nil }
         if let from = element.from, !from.isEmpty {
             let bareFrom = from.split(separator: "/").first.map(String.init) ?? from
-            guard bareFrom == ourBareJID else { return nil }
+            guard bareFrom.lowercased() == ourBareJID.lowercased() else { return nil }
         }
         guard let forwarded = result.child("forwarded", xmlns: Namespace.forward),
               let inner = forwarded.child("message"),
@@ -1489,6 +1525,7 @@ public actor XMPPSession {
     /// counted or they desynchronise the two sides.
     func sendCounted(_ stanza: Stanza) {
         let serialised = stanza.xml
+        testOnSendStanza?(stanza)
         transport.send(serialised)
         if management.isEnabled, StreamManagement.isCountable(stanza) {
             let awaitsReply = stanza.name == "iq" && (stanza.type == "get" || stanza.type == "set")
@@ -1823,6 +1860,19 @@ public actor XMPPSession {
             elementWaiters.append(matches)
             elementContinuations.append(continuation)
         }
+    }
+
+    func testDeliverIQReply(_ element: Stanza) {
+        guard let id = element.id, let continuation = iqContinuations.removeValue(forKey: id) else { return }
+        if element.type == "error" {
+            continuation.resume(throwing: Failure.unexpected(element.xml))
+        } else {
+            continuation.resume(returning: element)
+        }
+    }
+
+    func testSetSendObserver(_ handler: ((Stanza) -> Void)?) {
+        testOnSendStanza = handler
     }
 
     private func waitForIQ(id: String) async throws -> Stanza {
