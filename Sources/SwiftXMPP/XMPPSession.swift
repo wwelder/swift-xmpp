@@ -1171,18 +1171,18 @@ public actor XMPPSession {
     /// (e.g. `service-unavailable` on servers without roster support) is
     /// non-fatal so carbons and initial `<presence/>` are always sent.
     public func start() async throws {
-        var contacts: [Contact] = []
         do {
             let reply = try await sendIQ(
                 type: "get",
                 to: nil,
                 child: Stanza("query", ["xmlns": "jabber:iq:roster"])
             )
-            contacts = reply.child("query")?.children.compactMap(Contact.init) ?? []
+            let contacts = reply.child("query")?.children.compactMap(Contact.init) ?? []
+            emit(.rosterLoaded(contacts))
         } catch Failure.unexpected {
-            // IQ type='error' (e.g. service-unavailable, feature-not-implemented): non-fatal.
+            // IQ type='error' (e.g. service-unavailable, feature-not-implemented): non-fatal,
+            // and do not emit an empty roster so existing cached contacts are preserved.
         }
-        emit(.rosterLoaded(contacts))
         await enableCarbons()
         sendCounted(Stanza("presence"))
     }

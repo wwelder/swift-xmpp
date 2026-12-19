@@ -221,8 +221,8 @@ final class MessageExtensionTests: XCTestCase {
 
         let observer = Task {
             for await event in events {
-                if case let .rosterLoaded(contacts) = event {
-                    lock.withLock { sawRosterEmpty = contacts.isEmpty }
+                if case .rosterLoaded = event {
+                    lock.withLock { sawRosterEmpty = true }
                 }
             }
         }
@@ -252,10 +252,10 @@ final class MessageExtensionTests: XCTestCase {
         XCTAssertEqual(sent[0].name, "iq")
         XCTAssertNil(sent[0]["to"])
         XCTAssertNotNil(sent[0].child("query", xmlns: "jabber:iq:roster"))
-        // Still enables carbons and sends initial presence despite roster error.
+        // Still enables carbons and sends initial presence despite roster error, without wiping cached contacts.
         XCTAssertNotNil(sent[1].child("enable", xmlns: "urn:xmpp:carbons:2"))
         XCTAssertEqual(sent[2].name, "presence")
-        XCTAssertTrue(lock.withLock { sawRosterEmpty })
+        XCTAssertFalse(lock.withLock { sawRosterEmpty })
     }
 
     func testStartThrowsOnConnectionLossDuringRosterGetWithoutSendingPresence() async {
@@ -278,6 +278,10 @@ final class MessageExtensionTests: XCTestCase {
             lock.withLock { sentStanzas.append(stanza) }
             if stanza.name == "iq", stanza.child("query", xmlns: "jabber:iq:roster") != nil {
                 Task { await session.simulateConnectionLoss() }
+            } else if stanza.name == "iq", stanza.child("enable", xmlns: "urn:xmpp:carbons:2") != nil, let id = stanza.id {
+                // Reply immediately so any regression fails fast instead of hanging.
+                let okReply = Stanza("iq", ["type": "result", "id": id])
+                Task { await session.testDeliverIQReply(okReply) }
             }
         }
 
@@ -292,5 +296,28 @@ final class MessageExtensionTests: XCTestCase {
         let sent = lock.withLock { sentStanzas }
         XCTAssertEqual(sent.count, 1)
         XCTAssertFalse(lock.withLock { sawRosterEvent })
+    }
+
+    func testMAMUnwrapAcceptsHeadlineTypeMessages() {
+        let headlineResult = Stanza("message", ["from": "alice@example.org"], children: [
+            Stanza("result", ["xmlns": "urn:xmpp:mam:2", "queryid": "q-hl", "id": "arch-hl-1"], children: [
+                Stanza("forwarded", ["xmlns": "urn:xmpp:forward:0"], children: [
+                    Stanza("delay", ["xmlns": "urn:xmpp:delay", "stamp": "2026-12-18T20:00:00Z"]),
+                    Stanza("message", ["from": "bot@example.org/relay", "to": "alice@example.org", "id": "hl-1", "type": "headline"], children: [
+                        Stanza("body", text: "Archived headline message"),
+                    ]),
+                ]),
+            ]),
+        ])
+        let unwrapped = XMPPSession.unwrapMAMResult(headlineResult, ourBareJID: "alice@example.org")
+        XCTAssertEqual(unwrapped?.queryID, "q-hl")
+        if case let .message(msg) = unwrapped?.entry {
+            XCTAssertEqual(msg.counterpart, "bot@example.org")
+            XCTAssertEqual(msg.body, "Archived headline message")
+            XCTAssertEqual(msg.stanzaID, "arch-hl-1")
+            XCTAssertFalse(msg.isOutgoing)
+        } else {
+            XCTFail("Expected headline MAM result to unwrap as a message")
+        }
     }
 }
