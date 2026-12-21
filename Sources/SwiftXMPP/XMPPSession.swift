@@ -473,6 +473,23 @@ public actor XMPPSession {
         return success
     }
 
+    /// Validates and persists FAST / session tokens from a SASL2 `<success/>` element.
+    /// Returns the captured session token (if any), or throws when a one-time login
+    /// token was spent without receiving a usable FAST replacement token.
+    static func processSASL2SuccessTokens(
+        _ success: SASL2.Success,
+        jid: JID,
+        fastStore: FASTTokenStore?,
+        spentLoginToken: Bool
+    ) throws -> String? {
+        if let token = success.fastToken, let expiry = token.expiry, expiry > Date() {
+            fastStore?.saveFASTToken(token, for: jid.bare)
+        } else if spentLoginToken {
+            throw Failure.unexpected("the server issued no usable sign-in token for this device")
+        }
+        return success.sessionToken
+    }
+
     /// Keep what the server handed over, read the features of the signed-in
     /// stream, and for a new session bind a resource.
     private func finishSASL2(
@@ -486,16 +503,17 @@ public actor XMPPSession {
         // token must carry an expiry (XEP-0484 requires one) that is still
         // ahead; any other token could not sign this device in again, and is
         // not kept.
-        if let token = success.fastToken, let expiry = token.expiry, expiry > Date() {
-            fastStore?.saveFASTToken(token, for: jid.bare)
-        }
-        if let sessionToken = success.sessionToken {
-            saslSuccessToken = sessionToken
-        } else if spentLoginToken {
+        do {
+            if let sessionToken = try Self.processSASL2SuccessTokens(
+                success, jid: jid, fastStore: fastStore, spentLoginToken: spentLoginToken
+            ) {
+                saslSuccessToken = sessionToken
+            }
+        } catch {
             // The link is used up and nothing usable replaced it: reported,
             // not passed off as a sign-in the device could repeat.
             disconnect()
-            throw Failure.unexpected("the server issued no usable sign-in token for this device")
+            throw error
         }
         // SASL2 has no stream restart: the server follows <success/> with the
         // features of the signed-in stream (XEP-0388 §2.6.1). Stream
@@ -707,13 +725,13 @@ public actor XMPPSession {
         guard outcome.name == "success" else {
             throw Failure.authenticationRejected(outcome.children.first?.name ?? "unknown")
         }
-        if let jwt = outcome["jwt"], !jwt.isEmpty {
-            saslSuccessToken = jwt
-        }
         // Prove the server also knew the password. Not optional.
         if let decoded = Data(base64Encoded: outcome.text),
            let text = String(data: decoded, encoding: .utf8), !text.isEmpty {
             try scram.handle(finalMessage: text)
+        }
+        if let jwt = outcome["jwt"], !jwt.isEmpty {
+            saslSuccessToken = jwt
         }
     }
 

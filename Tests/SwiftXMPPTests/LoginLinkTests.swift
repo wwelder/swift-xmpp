@@ -364,6 +364,65 @@ final class ConnectionSettingsTests: XCTestCase {
             XCTAssertNotNil(store.loadFASTToken(for: jid.bare))
         }
     }
+
+    func testSpentLoginTokenSucceedsWithFASTTokenAndNoSessionJWT() throws {
+        let jid = try XCTUnwrap(JID("juliet@capulet.lit"))
+        let store = TestFASTStore()
+        let expiry = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let element = Stanza(
+            "success",
+            ["xmlns": "urn:xmpp:sasl:2"],
+            children: [
+                Stanza("token", ["xmlns": "urn:xmpp:fast:0", "token": "fast-tok", "expiry": expiry])
+            ]
+        )
+        let success = SASL2.Success(element, fastMechanism: "HT-SHA-256-NONE")
+        let sessionToken = try XMPPSession.processSASL2SuccessTokens(
+            success, jid: jid, fastStore: store, spentLoginToken: true
+        )
+        XCTAssertNil(sessionToken)
+        XCTAssertEqual(store.loadFASTToken(for: jid.bare)?.token, "fast-tok")
+    }
+
+    func testSpentLoginTokenFailsWithSessionJWTAndNoFASTToken() throws {
+        let jid = try XCTUnwrap(JID("juliet@capulet.lit"))
+        let store = TestFASTStore()
+        let element = Stanza(
+            "success",
+            ["xmlns": "urn:xmpp:sasl:2", "jwt": "jwt-only-token"]
+        )
+        let success = SASL2.Success(element, fastMechanism: "HT-SHA-256-NONE")
+        XCTAssertThrowsError(try XMPPSession.processSASL2SuccessTokens(
+            success, jid: jid, fastStore: store, spentLoginToken: true
+        ))
+        XCTAssertNil(store.loadFASTToken(for: jid.bare))
+    }
+
+    func testSpentLoginTokenCapturesBothFASTAndSessionJWT() throws {
+        let jid = try XCTUnwrap(JID("juliet@capulet.lit"))
+        let store = TestFASTStore()
+        let expiry = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let element = Stanza(
+            "success",
+            ["xmlns": "urn:xmpp:sasl:2", "jwt": "jwt-session-token"],
+            children: [
+                Stanza("token", ["xmlns": "urn:xmpp:fast:0", "token": "fast-tok", "expiry": expiry])
+            ]
+        )
+        let success = SASL2.Success(element, fastMechanism: "HT-SHA-256-NONE")
+        let sessionToken = try XMPPSession.processSASL2SuccessTokens(
+            success, jid: jid, fastStore: store, spentLoginToken: true
+        )
+        XCTAssertEqual(sessionToken, "jwt-session-token")
+        XCTAssertEqual(store.loadFASTToken(for: jid.bare)?.token, "fast-tok")
+    }
+}
+
+private final class TestFASTStore: FASTTokenStore {
+    private var tokens: [String: FASTToken] = [:]
+    func loadFASTToken(for account: String) -> FASTToken? { tokens[account] }
+    func saveFASTToken(_ token: FASTToken, for account: String) { tokens[account] = token }
+    func deleteFASTToken(for account: String) { tokens[account] = nil }
 }
 
 private final class Flag: @unchecked Sendable {
