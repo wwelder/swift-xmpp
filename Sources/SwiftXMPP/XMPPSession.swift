@@ -169,6 +169,10 @@ public actor XMPPSession {
 
     public private(set) var boundJID: String?
 
+    /// Optional server-issued bearer token returned as an attribute on the
+    /// SASL or SASL2 `<success/>` element (e.g. `<success jwt="..."/>`).
+    public private(set) var saslSuccessToken: String?
+
     /// Bare JID of this session, used to tell our own messages from others'.
     private var ourBareJID = ""
 
@@ -484,6 +488,9 @@ public actor XMPPSession {
         // not kept.
         if let token = success.fastToken, let expiry = token.expiry, expiry > Date() {
             fastStore?.saveFASTToken(token, for: jid.bare)
+        }
+        if let sessionToken = success.sessionToken {
+            saslSuccessToken = sessionToken
         } else if spentLoginToken {
             // The link is used up and nothing usable replaced it: reported,
             // not passed off as a sign-in the device could repeat.
@@ -604,6 +611,7 @@ public actor XMPPSession {
         encryptedQueue.removeAll()
         processingEncryptedQueue = false
         joinedRooms.removeAll()
+        saslSuccessToken = nil
         admission.reset()
         failAllWaiters(with: StreamTransport.Failure.closedByPeer)
         let unavailable = boundJID == nil ? "" : Stanza("presence", ["type": "unavailable"]).xml
@@ -699,6 +707,9 @@ public actor XMPPSession {
         guard outcome.name == "success" else {
             throw Failure.authenticationRejected(outcome.children.first?.name ?? "unknown")
         }
+        if let jwt = outcome["jwt"], !jwt.isEmpty {
+            saslSuccessToken = jwt
+        }
         // Prove the server also knew the password. Not optional.
         if let decoded = Data(base64Encoded: outcome.text),
            let text = String(data: decoded, encoding: .utf8), !text.isEmpty {
@@ -724,6 +735,9 @@ public actor XMPPSession {
         let outcome = try await waitForElement { $0.xmlns == Namespace.sasl }
         guard outcome.name == "success" else {
             throw Failure.authenticationRejected(outcome.children.first?.name ?? "unknown")
+        }
+        if let jwt = outcome["jwt"], !jwt.isEmpty {
+            saslSuccessToken = jwt
         }
     }
 
