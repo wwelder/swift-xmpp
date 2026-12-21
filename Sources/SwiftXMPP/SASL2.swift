@@ -94,10 +94,14 @@ enum SASL2 {
         var authorizationIdentifier: String?
         var additionalData: Data?
         var fastToken: FASTToken?
+        var sessionToken: String?
 
         init(_ element: Stanza, fastMechanism: String?) {
             authorizationIdentifier = element.childText("authorization-identifier")
             additionalData = element.child("additional-data").flatMap { decode($0.text) }
+            if let jwt = element["jwt"], !jwt.isEmpty {
+                sessionToken = jwt
+            }
             if let token = element.child("token", xmlns: SASL2.fastNamespace),
                let value = token["token"], !value.isEmpty {
                 fastToken = FASTToken(
